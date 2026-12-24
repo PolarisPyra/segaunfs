@@ -26,7 +26,8 @@ need() { missing="$missing
   - $1"; }
 
 for file in crackproof-menu sega_extract.py crackproof-menu.xml uninstall.sh \
-            menus/crackproof-menu.desktop.in menus/crackproof-menu-sega.desktop.in; do
+            menus/crackproof-menu.desktop.in menus/crackproof-menu-sega.desktop.in \
+            menus/crackproof-menu-sega-multi.desktop.in; do
   [ -f "$file" ] || die "$file is missing from this folder. Download the project again."
 done
 if [ ! -x /usr/bin/python3 ]; then

@@ -3,9 +3,10 @@ Type=Service
 MimeType=application/x-sega-fscrypt-app;application/x-sega-fscrypt-opt;
 Actions=CrackproofMenuSega;
 X-KDE-Protocol=file
+X-KDE-RequiredNumberOfUrls=1
 X-KDE-Priority=TopLevel
 
 [Desktop Action CrackproofMenuSega]
 Name=Extract encrypted SEGA container
 Icon=archive-extract
-Exec="@PROGRAM@" %F
+Exec="@PROGRAM@" %f

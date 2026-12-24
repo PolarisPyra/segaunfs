@@ -33,6 +33,7 @@ remove() {
 remove "$HOME/.local/bin/crackproof-menu" \
        "$menus/crackproof-menu.desktop" \
        "$menus/crackproof-menu-sega.desktop" \
+       "$menus/crackproof-menu-sega-multi.desktop" \
        "$menus/crackproof-menu-app.desktop" \
        "$menus/crackproof-menu-opt.desktop" \
        "$data/mime/packages/crackproof-menu.xml" \

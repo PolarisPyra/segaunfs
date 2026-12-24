@@ -1,6 +1,6 @@
 # crackproof-menu
 
-A KDE Dolphin service menu for extracting local archives. Right-click one or more `.app` / `.opt` files and choose **Extract encrypted SEGA container**, or right-click a standard archive and choose **Extract Here**. Each action uses KDE's archive icon and appears directly in the context menu.
+A KDE Dolphin service menu for extracting local archives. Right-click one or more `.app` / `.opt` files and choose **Extract encrypted SEGA container** (**containers** when several are selected), or right-click a standard archive and choose **Extract Here**. Each action uses KDE's archive icon and appears directly in the context menu.
 
 **Format support** depends on the file contents, not the extension:
 
