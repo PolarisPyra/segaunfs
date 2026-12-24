@@ -17,46 +17,69 @@ except Exception as err:
     sega_import_error = err
 
 
-def extract_sega(src, folder):
-    """Extract a SEGA container, with a best-effort kdialog progress bar."""
-    try:
-        proc = subprocess.Popen(
-            ['kdialog', '--title', 'crackproof-menu', '--progressbar',
-             f'Extracting {src.name}…', '0'],
-            stdin=subprocess.PIPE, text=True)
-    except Exception:
-        proc = None
-    state = {'total': None, 'last': 0.0}
+class ProgressDialog:
+    """A kdialog progress bar, which is controlled over D-Bus.
 
-    def progress(done, total, done_bytes, total_bytes):
-        if proc is None:
+    Best effort: without kdialog or dbus-send, or once the user closes the
+    window, every method quietly does nothing.
+    """
+    STEPS = 1000
+    IFACE = 'org.kde.kdialog.ProgressDialog'
+
+    def __init__(self, label):
+        self.service = None
+        self.last = 0.0
+        try:
+            out = subprocess.run(
+                ['kdialog', '--title', 'crackproof-menu', '--progressbar',
+                 label, str(self.STEPS)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=10).stdout.split()
+            if len(out) == 2:
+                self.service, self.path = out
+        except Exception:
+            pass
+
+    def _send(self, method, *args):
+        if self.service is None:
             return
         try:
-            if state['total'] != total:
-                state['total'] = total
-                proc.stdin.write(f'setMaximum {total}\n')
-            now = time.monotonic()
-            if now - state['last'] >= 0.25 or done == total:
-                state['last'] = now
-                proc.stdin.write(f'setValue {done}\n')
-                proc.stdin.flush()
+            subprocess.run(
+                ['dbus-send', '--session', '--print-reply',
+                 '--reply-timeout=2000', f'--dest={self.service}',
+                 self.path, method, *args],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5, check=True)
         except Exception:
-            pass  # dialog closed; keep extracting
+            self.service = None
 
+    def update(self, done, total):
+        now = time.monotonic()
+        if now - self.last < 0.5:
+            return
+        self.last = now
+        value = done * self.STEPS // total if total else 0
+        self._send('org.freedesktop.DBus.Properties.Set',
+                   f'string:{self.IFACE}', 'string:value',
+                   f'variant:int32:{value}')
+
+    def close(self):
+        self._send(f'{self.IFACE}.close')
+        self.service = None
+
+
+def extract_sega(src, folder):
+    """Extract a SEGA container while showing a progress dialog."""
+    dialog = ProgressDialog(f'Extracting {src.name}…')
     err = io.StringIO()
     try:
         with contextlib.redirect_stderr(err):
-            sega_extract.extract(src, folder, progress=progress)
+            sega_extract.extract(
+                src, folder,
+                progress=lambda _files, _total, done, total:
+                    dialog.update(done, total))
     finally:
-        if proc is not None:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
+        dialog.close()
     return err.getvalue()
 
 

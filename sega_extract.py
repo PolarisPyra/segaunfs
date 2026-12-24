@@ -22,21 +22,29 @@ Container layout (verified against real SDHD .app/.opt images):
 Requires python3 and the ``cryptography`` package.  Game keys are
 embedded below.
 
+Extraction maps every file to its byte extents in the container first,
+then a few threads read, decrypt and write large page-aligned windows in
+on-disk order.  Cost is dominated by disk I/O, not by Python.
+
 CLI:  ``sega_extract.py <container> <output-dir>``
 """
 
 from __future__ import annotations
 
 import bisect
+import mmap
 import os
+import queue
 import struct
 import sys
+import threading
+import time
 from array import array
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-__version__ = '1.0'
+__version__ = '1.1'
 
 __all__ = ['SegaError', 'Container', 'is_container', 'extract', 'GAME_KEYS']
 
@@ -135,11 +143,19 @@ GAME_KEYS = {
 PAGE = 4096
 SECTOR = 512
 BULK_READ_MIN = 64 * 1024
-MAX_CACHED_PAGES = 4096        # ~16 MiB of decrypted pages
+PAGE_GROUP = 16 * PAGE          # metadata reads fetch this much at once
+MAX_CACHED_GROUPS = 512        # ~32 MiB of decrypted metadata
+MFT_CHUNK = 1 << 20            # MFT records are read this much at once
+MAX_CACHED_MFT_CHUNKS = 96
 MAX_CACHED_RECORDS = 16384     # MFT records kept in memory
 MAX_CACHED_BITMAPS = 2048      # VHD block bitmaps kept in memory
 BAT_UNUSED = 0xFFFFFFFF
-CHUNK = 1 << 20                # extraction read/write chunk size
+CHUNK = 1 << 20                # directory read chunk size
+WINDOW = 4 << 20               # extraction reads/decrypts this much at once
+WINDOW_GAP = 64 * 1024         # unneeded bytes worth reading to merge windows
+MAX_PIECES = 512               # file pieces per window
+WORKERS = 2                    # extraction threads
+PROGRESS_INTERVAL = 0.1        # seconds between progress callbacks
 
 # Directories are marked in $FILE_NAME with bit 28
 # (these containers do not use the conventional 0x10 bit).
@@ -230,10 +246,13 @@ class Container:
 
         self.key = key
         self.iv = iv
-        self.f = open(self.path, 'rb')
-        self._pages = {}
-        self._order = []
-        self._evict = 0
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC)
+        self._groups = {}
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
 
     # -- reading ----------------------------------------------------------
 
@@ -253,78 +272,108 @@ class Container:
                 f'container data ends early (wanted {n} bytes at {offset})')
         return self._read(offset, n)
 
+    def read_uncached(self, offset, n):
+        """Like read_exact_at, but reads only the pages that are needed."""
+        if offset < 0 or offset + n > self.length:
+            raise SegaError(
+                f'container data ends early (wanted {n} bytes at {offset})')
+        start = offset // PAGE * PAGE
+        end = -(-(offset + n) // PAGE) * PAGE
+        return self._load(start, end - start)[offset - start:
+                                              offset - start + n]
+
+    def extents(self, offset, n):
+        yield offset, n
+
     def _read(self, offset, n):
-        if n < BULK_READ_MIN:
-            return self._read_cached(offset, n)
-        head = min((-offset) % PAGE, n)
+        if n >= BULK_READ_MIN:
+            return self.read_uncached(offset, n)
         out = bytearray()
-        if head:
-            out += self._read_cached(offset, head)
-        body_off = offset + head
-        body_len = (n - head) // PAGE * PAGE
-        if body_len:
-            buf = bytearray(body_len)
-            self._decrypt_into(body_off, buf)
-            out += buf
-        tail = n - head - body_len
-        if tail:
-            out += self._read_cached(body_off + body_len, tail)
-        return bytes(out)
-
-    def _read_cached(self, offset, n):
-        out = bytearray()
-        cur = offset
         while len(out) < n:
-            in_page = cur % PAGE
-            pg = self._page(cur // PAGE)
-            take = min(PAGE - in_page, n - len(out))
-            out += pg[in_page:in_page + take]
-            cur += take
+            cur = offset + len(out)
+            in_group = cur % PAGE_GROUP
+            group = self._group(cur - in_group)
+            piece = group[in_group:in_group + n - len(out)]
+            if not piece:
+                raise SegaError('container data ends early')
+            out += piece
         return bytes(out)
 
-    def _page(self, index):
-        pg = self._pages.get(index)
-        if pg is None:
-            buf = bytearray(PAGE)
-            self._decrypt_into(index * PAGE, buf)
-            pg = bytes(buf)
-            if len(self._pages) >= MAX_CACHED_PAGES:
-                victim = self._order[self._evict]
-                self._pages.pop(victim, None)
-                self._order[self._evict] = index
-                self._evict = (self._evict + 1) % MAX_CACHED_PAGES
-            else:
-                self._order.append(index)
-            self._pages[index] = pg
-        return pg
+    def _group(self, start):
+        group = self._groups.get(start)
+        if group is None:
+            end = min(start + PAGE_GROUP, -(-self.length // PAGE) * PAGE)
+            group = self._load(start, end - start)
+            if len(self._groups) >= MAX_CACHED_GROUPS:
+                del self._groups[next(iter(self._groups))]   # oldest
+            self._groups[start] = group
+        return group
 
-    def _decrypt_into(self, page_offset, buf):
-        """Decrypt one or more whole pages into ``buf`` (a bytearray)."""
-        self.f.seek(self.data_offset + page_offset)
-        ct = self.f.read(len(buf))
-        if len(ct) != len(buf):
-            raise SegaError('container data ends early')
-        dec = Cipher(algorithms.AES(self.key), modes.ECB()).decryptor()
-        d = dec.update(ct) + dec.finalize()
-        out = bytearray(len(ct))
-        iv = self.iv
-        pos = page_offset
-        for j in range(0, len(ct), PAGE):
-            # Per-page CBC: first block XORs the page IV, later blocks the
-            # previous ciphertext block.  The page IV is the file IV with
-            # the page offset XORed into its first eight bytes (repeated).
-            piv = bytes(iv[i] ^ ((pos >> (8 * (i % 8))) & 0xFF)
-                        for i in range(16))
-            prev = piv + ct[j:j + PAGE - 16]
-            x = (int.from_bytes(d[j:j + PAGE], 'big')
-                 ^ int.from_bytes(prev, 'big'))
-            out[j:j + PAGE] = x.to_bytes(PAGE, 'big')
-            pos += PAGE
-        buf[:] = out
+    def _load(self, page_offset, n):
+        """Read and decrypt whole pages; returns bytes."""
+        ct = os.pread(self.fd, n, self.data_offset + page_offset)
+        while len(ct) < n:
+            more = os.pread(self.fd, n - len(ct),
+                            self.data_offset + page_offset + len(ct))
+            if not more:
+                raise SegaError('container data ends early')
+            ct += more
+        out = bytearray(n + 16)
+        self.decrypt_pages(ct, out, page_offset)
+        return bytes(memoryview(out)[:n])
+
+    def decrypt_pages(self, ct, out, page_offset):
+        """Decrypt whole pages from ``ct`` into ``out`` (thread-safe).
+
+        ``out`` needs at least 15 spare bytes after the plaintext.
+
+        Every page is its own CBC stream, but CBC decryption only differs
+        between streams in what gets XORed into the first block.  So the
+        whole buffer is decrypted as one stream in a single OpenSSL call,
+        and then each page's first 16 bytes are corrected: XOR out the
+        previous page's last ciphertext block, XOR in the page's IV (the
+        file IV with the page offset XORed into both halves).  The
+        correction runs per byte column over all pages at once.
+        """
+        n = len(ct)
+        pages = n // PAGE
+        dec = Cipher(algorithms.AES(self.key), modes.CBC(bytes(16))) \
+            .decryptor()
+        dec.update_into(ct, out)
+        offsets = struct.pack(
+            f'<{pages}Q', *range(page_offset, page_offset + n, PAGE))
+        with memoryview(ct) as src, memoryview(out) as dst:
+            for k in range(16):
+                column = (
+                    int.from_bytes(dst[k:n:PAGE], 'little')
+                    ^ int.from_bytes(src[PAGE - 16 + k:n:PAGE], 'little') << 8
+                    ^ int.from_bytes(offsets[k % 8::8], 'little')
+                    ^ int.from_bytes(self.iv[k:k + 1] * pages, 'little'))
+                # The shift pushed the last page's block (which belongs to
+                # no page here) one byte past the end; mask it off.
+                column &= (1 << 8 * pages) - 1
+                dst[k:n:PAGE] = column.to_bytes(pages, 'little')
+
+
+def read_extents(container, extents):
+    """Join the plaintext of an extents() iterable into bytes."""
+    out = []
+    for source, n in extents:
+        if source is None:
+            out.append(bytes(n))
+        elif isinstance(source, int):
+            out.append(container.read_exact_at(source, n))
+        else:
+            out.append(source)
+    return out[0] if len(out) == 1 else b''.join(out)
 
 
 # ---------------------------------------------------------------------------
 # Attribute values (resident / data runs / attribute-list stitched).
+#
+# Everything readable has an ``extents(offset, n)`` generator that maps a byte
+# range to ``(source, length)`` pieces without reading the data.  A source is
+# a plaintext offset in the container, ``None`` for zeros, or literal bytes.
 # ---------------------------------------------------------------------------
 
 class ResidentValue:
@@ -341,6 +390,11 @@ class ResidentValue:
         if offset >= len(self.data) or n <= 0:
             return b''
         return self.data[offset:offset + n]
+
+    def extents(self, offset, n):
+        data = self.read_at(offset, n)
+        if data:
+            yield data, len(data)
 
 
 class RunsValue:
@@ -387,6 +441,21 @@ class RunsValue:
             idx += 1
         return bytes(out)
 
+    def extents(self, offset, n):
+        end = min(offset + n, self.total)
+        idx = max(bisect.bisect_right(self.starts, offset) - 1, 0)
+        while offset < end and idx < len(self.runs):
+            file_off, length, disk = self.runs[idx]
+            in_run = offset - file_off
+            take = min(length - in_run, end - offset)
+            if take > 0:
+                if disk is None:
+                    yield None, take
+                else:
+                    yield from self.reader.extents(disk + in_run, take)
+                offset += take
+            idx += 1
+
 
 class StitchedValue:
     """Value continued across several attribute-list entries.
@@ -431,6 +500,18 @@ class StitchedValue:
             out += chunk
             pos += len(chunk)
         return bytes(out)
+
+    def extents(self, offset, n):
+        end = min(offset + n, self.total)
+        idx = max(bisect.bisect_right(self.starts, offset) - 1, 0)
+        while offset < end and idx < len(self.segments):
+            span, value = self.segments[idx]
+            local = offset - self.starts[idx]
+            take = min(span - local, end - offset)
+            if take > 0:
+                yield from value.extents(local, take)
+                offset += take
+            idx += 1
 
 
 def read_value_exact(value, offset, n):
@@ -505,6 +586,7 @@ class Ntfs:
         self.mft_position = self.mft_lcn * self.cluster_size
         self._mft = None       # (runs, data_size) of MFT record 0's $DATA
         self._records = {}
+        self._mft_chunks = {}
 
     # -- MFT ---------------------------------------------------------------
 
@@ -546,11 +628,33 @@ class Ntfs:
                     break
             if pos is None:
                 raise SegaError(f'MFT record {n} is out of range')
-        data = bytearray(self.reader.read_exact_at(pos, self.file_record_size))
+        data = bytearray(self._read_record_bytes(n, pos))
         if data[:4] != b'FILE':
             raise SegaError(f'MFT record {n} has a bad signature')
         self._fixup(data)
         return bytes(data)
+
+    def _read_record_bytes(self, n, pos):
+        size = self.file_record_size
+        if n == 0:
+            return self.reader.read_exact_at(pos, size)
+        # Records are small and mostly all needed, so read the MFT in chunks.
+        index, in_chunk = divmod(n * size, MFT_CHUNK)
+        chunk = self._mft_chunks.get(index)
+        if chunk is None:
+            runs, _ = self._mft_data()
+            mft = RunsValue(runs[-1][0] + runs[-1][1], runs, self.reader)
+            try:
+                chunk = mft.read_at(index * MFT_CHUNK, MFT_CHUNK)
+            except SegaError:
+                chunk = b''
+            if len(self._mft_chunks) >= MAX_CACHED_MFT_CHUNKS:
+                del self._mft_chunks[next(iter(self._mft_chunks))]  # oldest
+            self._mft_chunks[index] = chunk
+        data = chunk[in_chunk:in_chunk + size]
+        if len(data) < size:        # unreadable neighbour: read it alone
+            data = self.reader.read_exact_at(pos, size)
+        return data
 
     @staticmethod
     def _fixup(data):
@@ -1004,106 +1108,103 @@ class VhdStack:
     # -- reading ----------------------------------------------------------
 
     def read_at(self, offset, n):
-        if offset >= self.total_size or n <= 0:
-            return b''
-        n = min(n, self.total_size - offset)
-        out = bytearray(n)
-        self._read_layer(len(self.layers) - 1, offset, out, 0, n)
-        return bytes(out)
+        return read_extents(self.container, self.extents(offset, n))
 
-    def _read_layer(self, layer_index, offset, out, base, length):
+    def extents(self, offset, n):
+        n = min(n, self.total_size - offset)
+        if n > 0:
+            yield from self._layer_extents(len(self.layers) - 1, offset, n)
+
+    def _layer_extents(self, layer_index, offset, length):
         layer = self.layers[layer_index]
         if layer.disk_type == 2:      # fixed disk: data is used as-is
-            self._read_raw_into(layer_index, offset, out, base, length)
+            yield from self._raw_extents(layer_index, offset, length)
             return
         block_size = layer.block_size
-        done = 0
-        while done < length:
-            pos = offset + done
-            block_index = pos // block_size
-            in_block = pos % block_size
-            chunk_len = min(block_size - in_block, length - done)
+        end_offset = offset + length
+        while offset < end_offset:
+            block_index, in_block = divmod(offset, block_size)
+            chunk_len = min(block_size - in_block, end_offset - offset)
             bat_entry = (layer.bat[block_index]
                          if block_index < len(layer.bat) else BAT_UNUSED)
             if bat_entry == BAT_UNUSED:
-                self._read_parent(layer_index, pos, out, base + done,
-                                  chunk_len)
+                yield from self._parent_extents(layer_index, offset,
+                                                chunk_len)
             else:
                 block_offset = bat_entry * SECTOR
+                data_offset = block_offset + layer.bitmap_size
                 bitmap = self._get_bitmap(layer_index, block_index,
-                                          block_offset, layer.bitmap_size)
-                for (start, end, present) in sector_runs(bitmap, in_block,
-                                                         chunk_len):
-                    # sector_runs returns block-absolute offsets; the chunk
-                    # view starts at in_block.
-                    dst_off = base + done + (start - in_block)
+                                          block_offset, layer)
+                if bitmap is None:    # every sector is present
+                    runs = ((in_block, in_block + chunk_len, True),)
+                else:
+                    runs = sector_runs(bitmap, in_block, chunk_len)
+                # Run bounds are relative to the block, not to ``offset``.
+                for (start, end, present) in runs:
                     if present:
-                        self._read_raw_into(
-                            layer_index,
-                            block_offset + layer.bitmap_size + start,
-                            out, dst_off, end - start)
+                        yield from self._raw_extents(
+                            layer_index, data_offset + start, end - start)
                     else:
-                        self._read_parent(
-                            layer_index, pos - in_block + start,
-                            out, dst_off, end - start)
-            done += chunk_len
+                        yield from self._parent_extents(
+                            layer_index, offset - in_block + start,
+                            end - start)
+            offset += chunk_len
 
-    def _read_parent(self, layer_index, offset, out, base, length):
+    def _parent_extents(self, layer_index, offset, length):
         if layer_index == 0:
-            out[base:base + length] = b'\0' * length
+            yield None, length
         else:
-            self._read_layer(layer_index - 1, offset, out, base, length)
+            yield from self._layer_extents(layer_index - 1, offset, length)
 
-    def _get_bitmap(self, layer_index, block_index, block_offset,
-                    bitmap_size):
+    def _get_bitmap(self, layer_index, block_index, block_offset, layer):
+        """Sector bitmap of a block, or None when all sectors are present."""
         key = (layer_index, block_index)
-        bm = self._bitmaps.get(key)
-        if bm is None:
-            if len(self._bitmaps) >= MAX_CACHED_BITMAPS:
-                self._bitmaps.clear()
-            bm = bytearray(bitmap_size)
-            self._read_raw_into(layer_index, block_offset, bm, 0,
-                                bitmap_size)
-            bm = bytes(bm)
-            self._bitmaps[key] = bm
-        return bm
+        try:
+            return self._bitmaps[key]
+        except KeyError:
+            pass
+        if len(self._bitmaps) >= MAX_CACHED_BITMAPS:
+            self._bitmaps.clear()
+        # Bitmaps are scattered between data blocks: skip the page cache.
+        bitmap = b''.join(
+            bytes(n) if source is None
+            else self.container.read_uncached(source, n)
+            if isinstance(source, int) else source
+            for source, n in self._raw_extents(layer_index, block_offset,
+                                               layer.bitmap_size))
+        used = layer.block_size // SECTOR // 8
+        if layer.block_size % (SECTOR * 8) == 0 \
+                and bitmap[:used] == b'\xff' * used:
+            bitmap = None
+        self._bitmaps[key] = bitmap
+        return bitmap
 
-    def _read_raw_into(self, layer_index, offset, out, base, length):
-        """Read raw bytes of one layer, mapped through its NTFS data runs."""
+    def _raw_extents(self, layer_index, offset, length):
+        """Map raw bytes of one layer through its NTFS data runs."""
         layer = self.layers[layer_index]
         if layer.is_resident:
-            avail = max(0, len(layer.resident) - offset)
-            n = min(avail, length)
-            if n > 0:
-                out[base:base + n] = layer.resident[offset:offset + n]
-            if n < length:
-                out[base + n:base + length] = b'\0' * (length - n)
+            data = layer.resident[offset:offset + length]
+            if data:
+                yield data, len(data)
+            if len(data) < length:
+                yield None, length - len(data)
             return
         if offset < 0:
             raise SegaError('VHD offset is negative')
         cs = self.cluster_size
-        runs = layer.runs
-        starts = layer.run_starts
-        done = 0
-        cur = offset
-        while done < length:
-            cluster_index = cur // cs
-            in_cluster = cur % cs
-            idx = bisect.bisect_right(starts, cluster_index) - 1
+        while length > 0:
+            idx = bisect.bisect_right(layer.run_starts, offset // cs) - 1
             if idx < 0:
                 raise SegaError('VHD offset precedes the first data run')
-            vcn_start, clusters, disk = runs[idx]
-            if cluster_index >= vcn_start + clusters:
+            vcn_start, clusters, disk = layer.runs[idx]
+            in_run = offset - vcn_start * cs
+            take = min(length, clusters * cs - in_run)
+            if take <= 0:
                 raise SegaError(
                     'VHD offset falls in a sparse gap of its VHD file')
-            cluster_in_run = cluster_index - vcn_start
-            remaining = (vcn_start + clusters) * cs - cur
-            chunk_len = min(length - done, remaining)
-            physical = disk + cluster_in_run * cs + in_cluster
-            chunk = self.container.read_exact_at(physical, chunk_len)
-            out[base + done: base + done + chunk_len] = chunk
-            done += chunk_len
-            cur += chunk_len
+            yield disk + in_run, take
+            offset += take
+            length -= take
 
 
 # ---------------------------------------------------------------------------
@@ -1168,6 +1269,9 @@ class PartitionReader:
             raise SegaError('partition data ends early')
         return data
 
+    def extents(self, offset, n):
+        return self.stack.extents(self.offset + offset, n)
+
 
 def find_exfat_partition(container):
     """Byte offset of the exFAT partition inside the container."""
@@ -1224,6 +1328,9 @@ class _NullStream:
     def read_at(self, offset, n):
         return b''
 
+    def extents(self, offset, n):
+        return iter(())
+
 
 class _ClusterFile:
     """A byte range spread over an exFAT cluster chain."""
@@ -1254,6 +1361,21 @@ class _ClusterFile:
             out += chunk
             cur += len(chunk)
         return bytes(out)
+
+    def extents(self, offset, n):
+        end = min(offset + n, self.data_len)
+        cs = self.vol.cluster_size
+        chain = self.chain
+        while offset < end and offset // cs < len(chain):
+            first = last = offset // cs
+            while (last + 1 < len(chain) and (last + 1) * cs < end
+                   and chain[last + 1] == chain[last] + 1):
+                last += 1
+            self.vol.cluster_offset(chain[last])        # bounds check
+            pos = self.vol.cluster_offset(chain[first]) + offset % cs
+            take = min((last + 1) * cs, end) - offset
+            yield self.vol.part_offset + pos, take
+            offset += take
 
 
 class ExFat:
@@ -1476,68 +1598,288 @@ class ExFat:
 # ---------------------------------------------------------------------------
 
 def _safe_join(outdir, rel):
+    """Validated destination path string for a path inside the container."""
     if not rel or rel.startswith(('/', '\\')):
         raise SegaError(f'unsafe path inside container: {rel!r}')
-    parts = []
-    for comp in rel.replace('\\', '/').split('/'):
+    rel = rel.replace('\\', '/')
+    for comp in rel.split('/'):
         if comp in ('', '.', '..'):
             raise SegaError(f'unsafe path inside container: {rel!r}')
-        parts.append(comp)
-    return outdir.joinpath(*parts)
+    return f'{outdir}/{rel}'
 
 
-def _write_stream(stream, entry, dest):
-    with open(dest, 'wb') as f:
-        off = 0
-        size = entry.size
-        while off < size:
-            want = min(CHUNK, size - off)
-            data = bytearray()
-            while len(data) < want:
-                piece = stream.read_at(off + len(data), want - len(data))
-                if not piece:
-                    break
-                data += piece
-            if not data:
-                raise SegaError(
-                    f'{entry.path}: container data ends early '
-                    f'({off} of {size} bytes read)')
-            f.write(data)
-            off += len(data)
+class _Output:
+    """One destination file; opened by its first piece, closed by its last."""
+    __slots__ = ('dest', 'size', 'remaining', 'fd', 'lock')
+
+    def __init__(self, dest, size):
+        self.dest = dest
+        self.size = size
+        self.remaining = size
+        self.fd = -1
+        self.lock = threading.Lock()
+
+    def write(self, data, offset):
+        """Write one piece; returns True when the file is complete."""
+        n = len(data)
+        with self.lock:
+            if self.fd < 0:
+                self.fd = self._open()
+                if n < self.size:       # zero extents stay holes
+                    os.ftruncate(self.fd, self.size)
+        done = 0
+        while done < n:
+            done += os.pwrite(self.fd, data[done:] if done else data,
+                              offset + done)
+        return self.finish(n)
+
+    def finish(self, n):
+        """Account for ``n`` bytes; returns True when the file is complete."""
+        with self.lock:
+            self.remaining -= n
+            if self.remaining:
+                return False
+            self.close()
+            return True
+
+    def create_empty(self):
+        """Create a file that has no data to write, only a size."""
+        fd = self._open()
+        try:
+            os.ftruncate(fd, self.size)
+        finally:
+            os.close(fd)
+
+    def _open(self):
+        return os.open(self.dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                       | os.O_CLOEXEC, 0o666)
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+
+class _Window:
+    """A page-aligned container range and the file pieces inside it."""
+    __slots__ = ('start', 'end', 'pieces')
+
+    def __init__(self):
+        self.start = self.end = 0
+        self.pieces = []    # (output, file_offset, source, length)
+
+
+class _Pipeline:
+    """Worker threads that read, decrypt and write windows."""
+
+    def __init__(self, container, on_progress):
+        self.container = container
+        self.on_progress = on_progress
+        self.lock = threading.Lock()
+        self.done_files = 0
+        self.done_bytes = 0
+        self.error = None
+        self.outputs = set()        # files that may still be open
+        self.last_progress = time.monotonic()
+        # Direct I/O skips the page cache: no extra copy, and a huge
+        # container does not push everything else out of memory.
+        self.fd = -1
+        direct = getattr(os, 'O_DIRECT', 0)
+        if direct and container.data_offset % PAGE == 0:
+            try:
+                self.fd = os.open(container.path,
+                                  os.O_RDONLY | os.O_CLOEXEC | direct)
+                os.preadv(self.fd, [mmap.mmap(-1, PAGE)],
+                          container.data_offset)
+            except OSError:         # not supported by this filesystem
+                if self.fd >= 0:
+                    os.close(self.fd)
+                    self.fd = -1
+        if self.fd < 0:
+            self.fd = os.open(container.path, os.O_RDONLY | os.O_CLOEXEC)
+        self.queue = queue.Queue(WORKERS * 2)
+        self.threads = [threading.Thread(target=self._work, daemon=True)
+                        for _ in range(WORKERS)]
+        for t in self.threads:
+            t.start()
+
+    # -- called from the main thread ----------------------------------------
+
+    def submit(self, window):
+        while True:
+            self.report()
+            try:
+                self.queue.put(window, timeout=PROGRESS_INTERVAL)
+                return
+            except queue.Full:
+                pass
+
+    def report(self, force=False):
+        if self.error is not None:
+            raise self.error
+        now = time.monotonic()
+        if force or now - self.last_progress >= PROGRESS_INTERVAL:
+            self.last_progress = now
+            self.on_progress(self.done_files, self.done_bytes)
+
+    def finish(self):
+        """Wait for all submitted windows and report the final state."""
+        for _ in self.threads:
+            self.submit(None)
+        for t in self.threads:
+            while t.is_alive():
+                t.join(PROGRESS_INTERVAL)
+                self.report()
+        self.report(force=True)
+
+    def shutdown(self):
+        """Stop the workers (also after an error) and close every file."""
+        if self.error is None and any(t.is_alive() for t in self.threads):
+            self.error = SegaError('extraction was interrupted')
+        while any(t.is_alive() for t in self.threads):
+            try:
+                self.queue.put(None, timeout=0.05)
+            except queue.Full:
+                pass
+        os.close(self.fd)
+        for output in self.outputs:
+            output.close()
+
+    def add_done(self, files, nbytes):
+        with self.lock:
+            self.done_files += files
+            self.done_bytes += nbytes
+
+    # -- worker threads -----------------------------------------------------
+
+    def _work(self):
+        # Page-aligned buffers, reused for every window.
+        size = WINDOW + PAGE
+        ct = memoryview(mmap.mmap(-1, size))
+        pt = memoryview(mmap.mmap(-1, size + PAGE))
+        while True:
+            window = self.queue.get()
+            if window is None:
+                return
+            if self.error is not None:
+                continue            # drain the queue
+            try:
+                self._process(window, ct, pt)
+            except BaseException as exc:
+                self.error = exc
+
+    def _process(self, window, ct, pt):
+        container = self.container
+        start = window.start
+        n = window.end - start
+        if n:
+            got = 0
+            while got < n:
+                r = os.preadv(self.fd, [ct[got:n]],
+                              container.data_offset + start + got)
+                if r <= 0:
+                    raise SegaError('container data ends early')
+                got += r
+            container.decrypt_pages(ct[:n], pt, start)
+        files = nbytes = 0
+        for output, offset, source, length in window.pieces:
+            if isinstance(source, int):
+                source = pt[source - start:source - start + length]
+            files += output.write(source, offset)
+            nbytes += length
+        self.add_done(files, nbytes)
+
+
+def _extract_files(container, jobs, pipeline):
+    """Map ``(output, value)`` jobs to windows and feed the pipeline."""
+    window = _Window()
+    for output, value in jobs:
+        size = output.size
+        offset = 0
+        zeros = 0
+        if size:
+            pipeline.outputs.add(output)
+        for source, length in value.extents(0, size) if size else ():
+            if source is None:
+                zeros += length
+                offset += length
+                continue
+            if not isinstance(source, int):
+                if len(window.pieces) >= MAX_PIECES:
+                    pipeline.submit(window)
+                    window = _Window()
+                window.pieces.append((output, offset, source, length))
+                offset += length
+                continue
+            if source < 0 or source + length > container.length:
+                raise SegaError(f'{output.dest}: container data ends early')
+            while length:
+                start = source // PAGE * PAGE
+                take = min(length, start + WINDOW - source)
+                end = -(-(source + take) // PAGE) * PAGE
+                if window.end == 0:
+                    window.start = start
+                    window.end = start
+                # Join the current window if this piece follows closely.
+                if (not window.start <= start <= window.end + WINDOW_GAP
+                        or len(window.pieces) >= MAX_PIECES
+                        or start >= window.start + WINDOW):
+                    pipeline.submit(window)
+                    window = _Window()
+                    window.start = start
+                elif end > window.start + WINDOW:
+                    take = window.start + WINDOW - source
+                    end = window.start + WINDOW
+                window.end = max(window.end, end)
+                window.pieces.append((output, offset, source, take))
+                source += take
+                offset += take
+                length -= take
+        if offset < size:
+            raise SegaError(
+                f'{output.dest}: container data ends early '
+                f'({offset} of {size} bytes mapped)')
+        if zeros == size:
+            output.create_empty()
+            pipeline.add_done(1, size)
+        elif zeros:
+            pipeline.add_done(int(output.finish(zeros)), zeros)
+        if len(pipeline.outputs) >= 4096:
+            pipeline.outputs = {o for o in pipeline.outputs if o.remaining}
+    if window.pieces:
+        pipeline.submit(window)
 
 
 def extract(path, outdir, progress=None):
     """Extract a SEGA container into ``outdir``.
 
-    ``progress`` (optional) is called as ``progress(files_done,
-    files_total, bytes_done, bytes_total)`` after every file.
-    Returns ``(files, bytes)``.
+    ``progress`` (optional) is called from this thread as
+    ``progress(files_done, files_total, bytes_done, bytes_total)``, a few
+    times per second and once at the end.  Returns ``(files, bytes)``.
     """
-    outdir = Path(outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
+    outdir = os.path.abspath(outdir)
+    os.makedirs(outdir, exist_ok=True)
     container = Container(path)
+    try:
+        return _extract(container, outdir, progress)
+    finally:
+        container.close()
 
+
+def _extract(container, outdir, progress):
     if container.container_type == 2:
         vol = ExFat(container)
         entries, warnings = vol.scan()
 
-        def reader_for(entry):
+        def value_for(entry):
             return vol.open_stream(*entry.stream)
     else:
         stack = VhdStack(container)
-        part = PartitionReader(stack)
-        ntfs = Ntfs(part)
+        ntfs = Ntfs(PartitionReader(stack))
         entries, warnings = ntfs.scan()
-        layouts = {}
 
-        def reader_for(entry):
-            value = layouts.get(entry.mft)
-            if value is None:
-                value = ntfs.find_value(entry.mft, 0x80, '')
-                if len(layouts) >= MAX_CACHED_RECORDS:
-                    layouts.clear()
-                layouts[entry.mft] = value
-            return value
+        def value_for(entry):
+            return ntfs.find_value(entry.mft, 0x80, '')
 
     for w in warnings:
         print(f'warning: {w}', file=sys.stderr)
@@ -1549,31 +1891,61 @@ def extract(path, outdir, progress=None):
         seen[e.path.lower()] = e
     entries = sorted(seen.values(), key=lambda e: e.path)
 
-    files = [e for e in entries if not e.is_dir]
-    total_files = len(files)
-    total_bytes = sum(e.size for e in files)
-    done_files = 0
-    done_bytes = 0
+    # Create all directories first, then plan the files in on-disk order.
+    made = {outdir}
+    files = []
+    total_bytes = 0
     for e in entries:
         dest = _safe_join(outdir, e.path)
-        if e.is_dir:
-            dest.mkdir(parents=True, exist_ok=True)
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        _write_stream(reader_for(e), e, dest)
-        done_files += 1
-        done_bytes += e.size
+        folder = dest if e.is_dir else dest.rpartition('/')[0]
+        if folder not in made:
+            os.makedirs(folder, exist_ok=True)
+            made.add(folder)
+        if not e.is_dir:
+            files.append((e, dest))
+            total_bytes += e.size
+    total_files = len(files)
+    if container.container_type != 2:
+        files.sort(key=lambda f: f[0].mft)      # read the MFT in order
+
+    jobs = []
+    for e, dest in files:
+        value = value_for(e)
+        jobs.append((_first_offset(value), _Output(dest, e.size), value))
+    jobs.sort(key=lambda job: job[0])
+
+    def on_progress(done_files, done_bytes):
         if progress is not None:
             progress(done_files, total_files, done_bytes, total_bytes)
+
+    pipeline = _Pipeline(container, on_progress)
+    try:
+        _extract_files(container, ((o, v) for _, o, v in jobs), pipeline)
+        pipeline.finish()
+    finally:
+        pipeline.shutdown()
     return total_files, total_bytes
 
 
+def _first_offset(value):
+    """Sort key: roughly where a value's data starts on its volume."""
+    if isinstance(value, StitchedValue):
+        value = value.segments[0][1]
+    if isinstance(value, RunsValue):
+        return next((disk for _, _, disk in value.runs if disk is not None),
+                    0)
+    if isinstance(value, _ClusterFile):
+        return value.chain[0] if value.chain else 0
+    return 0
+
+
 def _make_progress():
-    state = {'last': 0}
+    state = {'last': 0.0}
 
     def progress(done, total, done_bytes, total_bytes):
-        if done - state['last'] >= 200 or done == total:
-            state['last'] = done
+        now = time.monotonic()
+        if now - state['last'] >= 1 or done == total:
+            state['last'] = now
             print(f'{done}/{total} files '
                   f'({done_bytes / 2**20:.1f}/{total_bytes / 2**20:.1f} MiB)',
                   file=sys.stderr)
