@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-sega-fscrypt-app">
+    <comment>SEGA APP container</comment>
+    <glob pattern="*.app"/>
+  </mime-type>
+  <mime-type type="application/x-sega-fscrypt-opt">
+    <comment>SEGA OPT container</comment>
+    <glob pattern="*.opt"/>
+  </mime-type>
+</mime-info>

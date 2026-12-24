@@ -1,0 +1,36 @@
+#!/usr/bin/python3
+import sys, subprocess, tempfile, zipfile, tarfile
+from pathlib import Path
+
+def extract(src):
+    dest = src.with_name(src.stem + ' (extracted)')
+    if dest.exists() or dest.is_symlink():
+        raise ValueError(f'{dest.name} already exists.')
+    with tempfile.TemporaryDirectory(dir=src.parent, prefix='.extract-') as tmp:
+        folder = Path(tmp) / 'output'
+        folder.mkdir()
+        if zipfile.is_zipfile(src):
+            with zipfile.ZipFile(src) as archive:
+                for entry in archive.infolist():
+                    path = Path(entry.filename)
+                    if entry.flag_bits & 1 or path.is_absolute() or '..' in path.parts:
+                        raise ValueError('Encrypted or unsafe ZIP entry.')
+                archive.extractall(folder)
+        else:
+            with tarfile.open(src, 'r:*') as archive:
+                for entry in archive:
+                    if not (entry.isfile() or entry.isdir()):
+                        raise ValueError('Links and special files are unsupported.')
+                    archive.extract(entry, folder, filter='data')
+        folder.rename(dest)
+    return dest
+
+if __name__ == '__main__':
+    try:
+        dest = extract(Path(sys.argv[1]).absolute())
+    except Exception as err:
+        msg = 'This file is not a readable ZIP or tar archive. The filename extension alone does not identify the format. Encrypted game packages are unsupported.' if isinstance(err, tarfile.ReadError) else str(err)
+        print(msg, file=sys.stderr)
+        subprocess.run(['kdialog','--title','crackproof-menu','--error',msg])
+        sys.exit(1)
+    subprocess.run(['notify-send','crackproof-menu',f'Extracted to {dest.name}'])
