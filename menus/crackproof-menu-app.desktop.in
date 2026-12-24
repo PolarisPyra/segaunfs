@@ -7,6 +7,6 @@ X-KDE-RequiredNumberOfUrls=1
 X-KDE-Priority=TopLevel
 
 [Desktop Action CrackproofMenuApp]
-Name=Extract .app Here (ZIP or tar only)
+Name=Extract .app Here
 Icon=archive-extract
 Exec="@PROGRAM@" %f

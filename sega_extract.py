@@ -1,0 +1,1602 @@
+#!/usr/bin/env python3
+"""Pure-Python extraction of SEGA ALL.Net fscrypt containers (.app / .opt).
+
+Read-only: BootId decryption, per-page AES-128-CBC, layered dynamic-VHD
+reading on top of NTFS for .app containers, and exFAT reading for .opt
+containers.  Containers are never modified and nothing is mounted.
+
+Container layout (verified against real SDHD .app/.opt images):
+
+  * The first 96 bytes are a BootId, decrypted with AES-128-CBC under a
+    fixed key/IV.  It carries the game id (or OS id), the block size,
+    the block count and the header block count.
+  * From ``header_block_count * block_size`` onwards the file holds
+    encrypted page data.  Every 4096-byte page is decrypted with
+    AES-128-CBC; the per-page IV is derived from the page's plaintext
+    offset ("custom IV" mode) or taken from the per-game key table.
+  * APP containers decrypt to an NTFS volume that holds up to ten
+    layered dynamic VHD files (``internal_0.vhd`` .. ``internal_9.vhd``);
+    the top layer's partition is the game filesystem.
+  * OPTION containers decrypt to a bare exFAT filesystem.
+
+Requires python3 and the ``cryptography`` package.  Game keys are
+embedded below.
+
+CLI:  ``sega_extract.py <container> <output-dir>``
+"""
+
+from __future__ import annotations
+
+import bisect
+import os
+import struct
+import sys
+from array import array
+from pathlib import Path
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+__version__ = '1.0'
+
+__all__ = ['SegaError', 'Container', 'is_container', 'extract', 'GAME_KEYS']
+
+# ---------------------------------------------------------------------------
+# Fixed container constants.
+# ---------------------------------------------------------------------------
+
+BOOTID_KEY = bytes.fromhex('09ca5efd30c9aaef3804d0a7e3fa7120')
+BOOTID_IV = bytes.fromhex('b155c22c2e7f0491fa7f0fdc217aff90')
+
+# First-page plaintext signatures, used as the CBC IV when deriving the
+# per-container IV for containers with use_custom_iv set.
+NTFS_HEADER = bytes.fromhex('eb52904e544653202020200010010000')
+EXFAT_HEADER = bytes.fromhex('eb769045584641542020200000000000')
+
+# Keys for OPTION (.opt) containers.
+OPTION_KEY = bytes.fromhex('5c84a9e726eaa5dd351f2b0750c23697')
+OPTION_IV = bytes.fromhex('c063bf6f562d084d7963c987f5281761')
+
+# Per-game (and per-OS) AES key table.
+GAME_KEYS = {
+    'SBZS': (bytes.fromhex('2ecbcff65ce0abecc10547f8ac8351d8'), bytes.fromhex('f2ac6c2817d0574bba113d497e319f3e')),
+    'SBZT': (bytes.fromhex('9ab9ce55ed9c194a715a73a7699f795b'), bytes.fromhex('8552de88fedda6e859369fb000f44d5b')),
+    'SBZU': (bytes.fromhex('eb1228254cdd3077eb3e441c0227bf40'), bytes.fromhex('3f9b4676118cee129fe2f1cb2747bca5')),
+    'SBZV': (bytes.fromhex('3274a399594d84779625940b69c02d3f'), bytes.fromhex('675ba66d29c87923f5f154c406afee42')),
+    'SDAP': (bytes.fromhex('41b5027c5e99d94aa9335d6d71838ecf'), bytes.fromhex('41b5027c5e99d94aa9335d6d71838ecf')),
+    'SDAQ': (bytes.fromhex('c28f22bc1b339ae64180739886dc83d6'), bytes.fromhex('0a29fd145d72bf8dedd436025df0a9fc')),
+    'SDAV': (bytes.fromhex('eed95513266a499a55e265b049169c44'), bytes.fromhex('84c0e5931d91a6a477d62c271546056e')),
+    'SDBE': (bytes.fromhex('7053fb944572e5b631a665cef4b5bcdd'), bytes.fromhex('ae4d7e884002c79eb35711554d613057')),
+    'SDBN': (bytes.fromhex('c1f14ae2e85b095e313c8baec125805e'), bytes.fromhex('3c538eea66251acd5404b93f8976a7f7')),
+    'SDBT': (bytes.fromhex('a6a870671fd432ec637adf7a822f97da'), bytes.fromhex('2c277f31cd550cfa2c993b4dd56b85ae')),
+    'SDBX': (bytes.fromhex('3dc19c2d0c20ac199d5fa46e7f6335a6'), bytes.fromhex('d8f029ec90fe55be67584f742c55ef8b')),
+    'SDBZ': (bytes.fromhex('521bde4460f4184edd879136adeea5ee'), bytes.fromhex('1b8324032db69d7b0954794aa229fe68')),
+    'SDCA': (bytes.fromhex('1649490a03d6c2aec1c496982cb0405c'), bytes.fromhex('4680711c7e67a26f9230d5af74b5dcfb')),
+    'SDCD': (bytes.fromhex('43b38502d8f6d3c7b02b95fc28db5308'), bytes.fromhex('6dfcb94bf74f152b55f3e0c7f35b44b5')),
+    'SDCF': (bytes.fromhex('df986883da837538e37b959a3e4117cd'), bytes.fromhex('dabf539738852f17714811af70435a83')),
+    'SDCH': (bytes.fromhex('e2da769e94f1d3aca1930cdbe0708c9f'), bytes.fromhex('c7dcce203c84ab0477236d697570dadc')),
+    'SDCR': (bytes.fromhex('4961a51fd36f14e72664f52373052160'), bytes.fromhex('25d7d1341a282c5e0a34c64562c023ec')),
+    'SDCT': (bytes.fromhex('d6ae51f10ec76da93c981800fc3ad3cb'), bytes.fromhex('fb8e43e280d330d06581732f2e11a6dc')),
+    'SDCX': (bytes.fromhex('79504ccc509b67d1f7a3f593e6f9d9d6'), bytes.fromhex('1551ea8926f2aee233eec309de3e5f3c')),
+    'SDDB': (bytes.fromhex('875679b2cd1637962b0db25c51fb21a6'), bytes.fromhex('8ef44722a0566e8f572356245687fbe5')),
+    'SDDD': (bytes.fromhex('564e967873de6cbcd22efeca6952e9dc'), bytes.fromhex('4e3dd465cf09cd82b259f7bed5fc2d6d')),
+    'SDDF': (bytes.fromhex('65058573a0cb81749e694ae164c61b04'), bytes.fromhex('981c4f45e3c6958f054e5d00916bdf2b')),
+    'SDDJ': (bytes.fromhex('630fe52276537bd7fb267adf175f4e99'), bytes.fromhex('dc5755be57ded2cdb34433bbba2204ff')),
+    'SDDL': (bytes.fromhex('992458295fd06d6a8af0dfb3f6854c19'), bytes.fromhex('8484906d4cd5fd225e032843ed37495d')),
+    'SDDM': (bytes.fromhex('0127958210f6ae9bdeb8975018b5af24'), bytes.fromhex('181716badccff4bc2b1e29ae02a1bbbb')),
+    'SDDN': (bytes.fromhex('41dd8e66290117ac67d311a2f0a6416e'), bytes.fromhex('73e18e8418f6ceefb11e2767fdea190c')),
+    'SDDP': (bytes.fromhex('cf6d64427eeca47674e17bcd46d1ea8c'), bytes.fromhex('ce5174093d26ca2a31b58541e85ac276')),
+    'SDDS': (bytes.fromhex('161bec6d90989d0e26d791170607a440'), bytes.fromhex('81dc26a27028e2092332038aa1bffc47')),
+    'SDDT': (bytes.fromhex('3f7658728b9517d3314e684fa2e2a045'), bytes.fromhex('41578833c547aaff04db597a6e9eb784')),
+    'SDDU': (bytes.fromhex('649ae9982625f90c55af86713c55d3fd'), bytes.fromhex('187116fc4647a7d3b6f2303a34f0a2fe')),
+    'SDDW': (bytes.fromhex('118565d344f3e14ca69299eeac049bb9'), bytes.fromhex('9d6d392ec35ed94ef9fe0a5be0573981')),
+    'SDDX': (bytes.fromhex('428bff0f9e7aafc169a7a75751ffda98'), bytes.fromhex('f8250594f425332c6d349d7ea0e86669')),
+    'SDEA': (bytes.fromhex('9f9cf148ac3c50aaf925af1dfb27f58b'), bytes.fromhex('4d8ebbd971896b8a4a3dd84a23b329fc')),
+    'SDEB': (bytes.fromhex('d511ed690415f6359843a134fd47836a'), bytes.fromhex('ac139b382acdd112e31564ea7f38186c')),
+    'SDEC': (bytes.fromhex('f272e5016863af2ba0337f50de686f6e'), bytes.fromhex('5327e132631e7f71b61be7cc0df382ce')),
+    'SDED': (bytes.fromhex('21fcec779a16769f5277a36fb542992c'), bytes.fromhex('22b50239f1b40ccc3e55a2d69c69b160')),
+    'SDEE': (bytes.fromhex('191eb7440672dab08ddbb7195efb356f'), bytes.fromhex('c278b5386dc38bd76d71dbcd826954cf')),
+    'SDEG': (bytes.fromhex('721853dbe2d30bafe24f0edbd210deeb'), bytes.fromhex('4dfb0bcec86159aab297166bcd509e6f')),
+    'SDEJ': (bytes.fromhex('9de1ea6ae38d9011f55d8ee864395d24'), bytes.fromhex('f60cde21982876d12d17662a48d90836')),
+    'SDEM': (bytes.fromhex('700617f293696c07fb9f356d3b99240d'), bytes.fromhex('667d026d6cdf329ff351dbaf7098e81d')),
+    'SDEP': (bytes.fromhex('fa2b7ca53a823c152d940972cbf532f5'), bytes.fromhex('f4af35120c48617704bb5b8471797a62')),
+    'SDER': (bytes.fromhex('7d73367ebb218ec82930d58dc6d7950b'), bytes.fromhex('9788c3eca2db6ba92bac4f6f7b706308')),
+    'SDET': (bytes.fromhex('4643e7b2c3006e0264163edc8545fb72'), bytes.fromhex('612bca81ea2958ffbac36f780f1ed688')),
+    'SDEU': (bytes.fromhex('23b3e9bb47e3ac9998f6e6c1adc4ae33'), bytes.fromhex('a964714cea60688407bf554bd1c27ec2')),
+    'SDEV': (bytes.fromhex('3c1f018d88926d98163b07a1563a4818'), bytes.fromhex('ca7373c9c7dfebac0fc24254c030e4ad')),
+    'SDEZ': (bytes.fromhex('d136eba05d40e82682e6aad8d9e8688c'), bytes.fromhex('c484deeaa0249ef46695f63694b7372f')),
+    'SDFA': (bytes.fromhex('8e816b4362db24a230877885864d206d'), bytes.fromhex('8e5a0ba6a0a1150d47d12bdb64debba7')),
+    'SDFE': (bytes.fromhex('f61719c371e5bca6788c139a53091617'), bytes.fromhex('67d43173e343813fa2097fd32992a8e2')),
+    'SDFG': (bytes.fromhex('3398fb86bfe630a14979411879861ac7'), bytes.fromhex('a794c49c2c7639cd80571807c17246ff')),
+    'SDFL': (bytes.fromhex('2449b48067b9176a6e0f9563481e97f4'), bytes.fromhex('616f8710454632eb4fb1d89d8c19c19a')),
+    'SDFN': (bytes.fromhex('29f62e22c6a9fd8be327631c68546405'), bytes.fromhex('2a860976e6d98513825f291e56cfb5ee')),
+    'SDFP': (bytes.fromhex('570b87263a7ca0aa4c1388e204ee6d4b'), bytes.fromhex('7640886011a2300a91fad9f36a8c4775')),
+    'SDFT': (bytes.fromhex('92a25f388c50737e39c3c2f006645f31'), bytes.fromhex('a97e72f990417488cb4c67f8f0c3fb25')),
+    'SDFV': (bytes.fromhex('fe82db9a60295d829b95f03c2276018b'), bytes.fromhex('34d82772ae18174f0a181dc53399ea9c')),
+    'SDGA': (bytes.fromhex('0a6610a62ef670c65b7e7b1750ffb7a1'), bytes.fromhex('17a2a22915f81c5896edbba4c412585e')),
+    'SDGB': (bytes.fromhex('7ca4e6b6f3d6e8b26472973887d7fa3a'), bytes.fromhex('53fe7135762de3f97e7fe76b0fef3f27')),
+    'SDGH': (bytes.fromhex('b3e30e7eabac3767ade13c69c9b2f22b'), bytes.fromhex('03deaea3742d69675b36cddc8b15ac91')),
+    'SDGK': (bytes.fromhex('9dc4a17fc39fca5a8a358984801caaa7'), bytes.fromhex('e0445b11dcfa0dae56c85e8787e11d9b')),
+    'SDGP': (bytes.fromhex('c87ab31247e7b6ff95fdd79fb91f9f37'), bytes.fromhex('2467ab3c031e3dc0568b7077efd27c36')),
+    'SDGQ': (bytes.fromhex('c5356dae7b066bce88984aec36deb62d'), bytes.fromhex('4e9f2982460e2fd907bde15709edfba7')),
+    'SDGS': (bytes.fromhex('a5150cc5065d2c59ee2f8f332cbd29d5'), bytes.fromhex('84014d26696f290ad7ead70c7549bd81')),
+    'SDGT': (bytes.fromhex('9d0bba20d1e84f2459399f5383beee72'), bytes.fromhex('5d340013fdfb2464d253093602fe4b64')),
+    'SDGV': (bytes.fromhex('573f5c8cc44f10f31ec749b695ebe886'), bytes.fromhex('6bfca86f9d208a7944cdfc25ea3cd220')),
+    'SDGY': (bytes.fromhex('c04b663a59055acbdfebc6d3df0e6a04'), bytes.fromhex('76fc5f1d88605107947d0c1ff347022d')),
+    'SDGZ': (bytes.fromhex('9ad74efb208d6ee4fe5ee770331712cf'), bytes.fromhex('45f6e53f0eb8fae6665b45444a61e266')),
+    'SDHD': (bytes.fromhex('3abd00d7a820ce862eaf474bf6c8f33e'), bytes.fromhex('0f1e7eea78da7e037e0552c2843e1b6a')),
+    'SDHH': (bytes.fromhex('fc6f887f3717c5d6713113b92fa3fb27'), bytes.fromhex('ad76606460dbe1e91e41bef7ab0c1535')),
+    'SDHJ': (bytes.fromhex('985ea66ecb5b1f208c90e2b898f0b073'), bytes.fromhex('164a65422e7f01b7f1b0849fc7737cdb')),
+    'SDHK': (bytes.fromhex('bc92d63c2a099ca2315a483c3041fdd7'), bytes.fromhex('b14d8449b6d4325d83a2774b13dd21ff')),
+    'SDHN': (bytes.fromhex('892123a26d7c03d49edd12a80ee0c58f'), bytes.fromhex('76aa15a6868b8dbdf7207906354d5169')),
+    'SDHR': (bytes.fromhex('1fb897cab97c8170a6ac0a21685c58d9'), bytes.fromhex('f9b60f65b01e8e836a4bc20f7d39faf5')),
+    'ACA': (bytes.fromhex('e4281bcf48c4d28eb05772ce6f98587a'), bytes.fromhex('6cee7f5a2c4b5f1e93c5949114ff0b74')),
+}
+
+PAGE = 4096
+SECTOR = 512
+BULK_READ_MIN = 64 * 1024
+MAX_CACHED_PAGES = 4096        # ~16 MiB of decrypted pages
+MAX_CACHED_RECORDS = 16384     # MFT records kept in memory
+MAX_CACHED_BITMAPS = 2048      # VHD block bitmaps kept in memory
+BAT_UNUSED = 0xFFFFFFFF
+CHUNK = 1 << 20                # extraction read/write chunk size
+
+# Directories are marked in $FILE_NAME with bit 28
+# (these containers do not use the conventional 0x10 bit).
+NTFS_IS_DIRECTORY = 0x1000_0000
+
+
+class SegaError(Exception):
+    """Every container/format problem; the message is safe to show."""
+
+
+def _cbc_decrypt(key, iv, data):
+    dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    return dec.update(data) + dec.finalize()
+
+
+# ---------------------------------------------------------------------------
+# Container: BootId parsing + paged AES decryption.
+# ---------------------------------------------------------------------------
+
+def _probe(path):
+    """Read and sanity-check the BootId; return the decrypted 96 bytes."""
+    with open(path, 'rb') as f:
+        raw = f.read(96)
+    if len(raw) < 96:
+        raise SegaError('file is too small to be a SEGA container')
+    b = _cbc_decrypt(BOOTID_KEY, BOOTID_IV, raw)
+    if b[13] not in (0, 1, 2):
+        raise SegaError('not a SEGA ALL.Net container')
+    block_count, block_size, header_blocks = struct.unpack_from('<QQQ', b, 32)
+    if block_size < 512 or block_size > (1 << 24):
+        raise SegaError('container has an implausible block size')
+    if header_blocks >= block_count:
+        raise SegaError('container has an implausible block count')
+    if header_blocks * block_size >= os.path.getsize(path):
+        raise SegaError('container header extends past the end of the file')
+    return b
+
+
+def is_container(path):
+    """Cheap content sniff for the menu helper.  Never raises."""
+    try:
+        _probe(path)
+        return True
+    except Exception:
+        return False
+
+
+class Container:
+    """An opened fscrypt container: BootId plus paged AES decryption."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        b = _probe(self.path)
+        self.container_type = b[13]
+        self.use_custom_iv = bool(b[15])
+        self.game_id = b[16:20]
+        self.os_id = b[64:67]
+        self.block_count, self.block_size, self.header_blocks = \
+            struct.unpack_from('<QQQ', b, 32)
+        self.data_offset = self.header_blocks * self.block_size
+        self.length = self.block_size * (self.block_count - self.header_blocks)
+
+        if self.container_type == 2:
+            key, iv = OPTION_KEY, OPTION_IV
+            expected = EXFAT_HEADER
+        else:
+            raw_id = self.os_id if self.container_type == 0 else self.game_id
+            what = 'OS id' if self.container_type == 0 else 'game id'
+            try:
+                gid = raw_id.decode('utf-8')
+            except UnicodeDecodeError:
+                raise SegaError(f'container has an invalid {what}') from None
+            keys = GAME_KEYS.get(gid)
+            if keys is None:
+                raise SegaError(
+                    f'no decryption keys are known for {gid!r}; '
+                    'this container cannot be extracted')
+            key, iv = keys
+            expected = NTFS_HEADER
+
+        if self.use_custom_iv or iv is None:
+            with open(self.path, 'rb') as f:
+                f.seek(self.data_offset)
+                head = f.read(16)
+            if len(head) < 16:
+                raise SegaError('container is too small to derive an IV')
+            iv = _cbc_decrypt(key, expected, head)
+
+        self.key = key
+        self.iv = iv
+        self.f = open(self.path, 'rb')
+        self._pages = {}
+        self._order = []
+        self._evict = 0
+
+    # -- reading ----------------------------------------------------------
+
+    def read_at(self, offset, n):
+        """Read up to ``n`` plaintext bytes; short only at end of data."""
+        if offset >= self.length or n <= 0:
+            return b''
+        n = min(n, self.length - offset)
+        return self._read(offset, n)
+
+    def read_exact_at(self, offset, n):
+        """Read exactly ``n`` plaintext bytes or raise."""
+        if n <= 0:
+            return b''
+        if offset >= self.length or offset + n > self.length:
+            raise SegaError(
+                f'container data ends early (wanted {n} bytes at {offset})')
+        return self._read(offset, n)
+
+    def _read(self, offset, n):
+        if n < BULK_READ_MIN:
+            return self._read_cached(offset, n)
+        head = min((-offset) % PAGE, n)
+        out = bytearray()
+        if head:
+            out += self._read_cached(offset, head)
+        body_off = offset + head
+        body_len = (n - head) // PAGE * PAGE
+        if body_len:
+            buf = bytearray(body_len)
+            self._decrypt_into(body_off, buf)
+            out += buf
+        tail = n - head - body_len
+        if tail:
+            out += self._read_cached(body_off + body_len, tail)
+        return bytes(out)
+
+    def _read_cached(self, offset, n):
+        out = bytearray()
+        cur = offset
+        while len(out) < n:
+            in_page = cur % PAGE
+            pg = self._page(cur // PAGE)
+            take = min(PAGE - in_page, n - len(out))
+            out += pg[in_page:in_page + take]
+            cur += take
+        return bytes(out)
+
+    def _page(self, index):
+        pg = self._pages.get(index)
+        if pg is None:
+            buf = bytearray(PAGE)
+            self._decrypt_into(index * PAGE, buf)
+            pg = bytes(buf)
+            if len(self._pages) >= MAX_CACHED_PAGES:
+                victim = self._order[self._evict]
+                self._pages.pop(victim, None)
+                self._order[self._evict] = index
+                self._evict = (self._evict + 1) % MAX_CACHED_PAGES
+            else:
+                self._order.append(index)
+            self._pages[index] = pg
+        return pg
+
+    def _decrypt_into(self, page_offset, buf):
+        """Decrypt one or more whole pages into ``buf`` (a bytearray)."""
+        self.f.seek(self.data_offset + page_offset)
+        ct = self.f.read(len(buf))
+        if len(ct) != len(buf):
+            raise SegaError('container data ends early')
+        dec = Cipher(algorithms.AES(self.key), modes.ECB()).decryptor()
+        d = dec.update(ct) + dec.finalize()
+        out = bytearray(len(ct))
+        iv = self.iv
+        pos = page_offset
+        for j in range(0, len(ct), PAGE):
+            # Per-page CBC: first block XORs the page IV, later blocks the
+            # previous ciphertext block.  The page IV is the file IV with
+            # the page offset XORed into its first eight bytes (repeated).
+            piv = bytes(iv[i] ^ ((pos >> (8 * (i % 8))) & 0xFF)
+                        for i in range(16))
+            prev = piv + ct[j:j + PAGE - 16]
+            x = (int.from_bytes(d[j:j + PAGE], 'big')
+                 ^ int.from_bytes(prev, 'big'))
+            out[j:j + PAGE] = x.to_bytes(PAGE, 'big')
+            pos += PAGE
+        buf[:] = out
+
+
+# ---------------------------------------------------------------------------
+# Attribute values (resident / data runs / attribute-list stitched).
+# ---------------------------------------------------------------------------
+
+class ResidentValue:
+    __slots__ = ('data',)
+
+    def __init__(self, data):
+        self.data = data
+
+    @property
+    def len(self):
+        return len(self.data)
+
+    def read_at(self, offset, n):
+        if offset >= len(self.data) or n <= 0:
+            return b''
+        return self.data[offset:offset + n]
+
+
+class RunsValue:
+    """Non-resident attribute value built from NTFS data runs.
+
+    ``runs`` is a list of ``(file_offset, length, disk_offset_or_None)``;
+    a ``None`` disk offset means a sparse (zero) run.
+    """
+    __slots__ = ('total', 'runs', 'starts', 'reader')
+
+    def __init__(self, total, runs, reader):
+        self.total = total
+        self.runs = runs
+        self.starts = [r[0] for r in runs]
+        self.reader = reader
+
+    @property
+    def len(self):
+        return self.total
+
+    def read_at(self, offset, n):
+        if offset >= self.total or n <= 0:
+            return b''
+        want = min(n, self.total - offset)
+        out = bytearray()
+        idx = bisect.bisect_right(self.starts, offset) - 1
+        pos = offset
+        while len(out) < want:
+            if idx >= len(self.runs):
+                break
+            file_off, length, disk = self.runs[idx]
+            if pos < file_off + length:
+                in_run = pos - file_off
+                take = min(length - in_run, want - len(out))
+                if disk is None:
+                    out += b'\0' * take
+                    pos += take
+                else:
+                    chunk = self.reader.read_at(disk + in_run, take)
+                    if not chunk:
+                        break
+                    out += chunk
+                    pos += len(chunk)
+            idx += 1
+        return bytes(out)
+
+
+class StitchedValue:
+    """Value continued across several attribute-list entries.
+
+    ``segments`` is a list of ``(span, value)`` in attribute-list order;
+    ``total`` is the first segment's reported data size.
+    """
+    __slots__ = ('segments', 'starts', 'total')
+
+    def __init__(self, segments, total):
+        self.segments = segments
+        self.starts = []
+        acc = 0
+        for span, _ in segments:
+            self.starts.append(acc)
+            acc += span
+        self.total = total
+
+    @property
+    def len(self):
+        return self.total
+
+    def read_at(self, offset, n):
+        if offset >= self.total or n <= 0:
+            return b''
+        want = min(n, self.total - offset)
+        out = bytearray()
+        idx = bisect.bisect_right(self.starts, offset) - 1
+        pos = offset
+        while len(out) < want:
+            if idx >= len(self.segments):
+                break
+            span, value = self.segments[idx]
+            local = pos - self.starts[idx]
+            if local >= span:
+                idx += 1
+                continue
+            chunk = value.read_at(local, min(want - len(out), span - local))
+            if not chunk:
+                idx += 1
+                continue
+            out += chunk
+            pos += len(chunk)
+        return bytes(out)
+
+
+def read_value_exact(value, offset, n):
+    """Read exactly ``n`` bytes from any value, or raise."""
+    out = bytearray()
+    while len(out) < n:
+        chunk = value.read_at(offset + len(out), n - len(out))
+        if not chunk:
+            break
+        out += chunk
+    if len(out) < n:
+        raise SegaError('attribute value ends early')
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
+# NTFS.
+# ---------------------------------------------------------------------------
+
+class _RawAttr:
+    __slots__ = ('off', 'ty', 'length', 'nonres', 'name', 'flags', 'inst',
+                 'rec')
+
+    def __init__(self, off, ty, length, nonres, name, flags, inst, rec):
+        self.off = off
+        self.ty = ty
+        self.length = length
+        self.nonres = nonres
+        self.name = name
+        self.flags = flags
+        self.inst = inst
+        self.rec = rec
+
+
+class Ntfs:
+    """Read-only NTFS volume over a reader with read_at/read_exact_at."""
+
+    def __init__(self, reader):
+        self.reader = reader
+        boot = reader.read_exact_at(0, 512)
+        if boot[3:7] != b'NTFS':
+            raise SegaError('not an NTFS volume')
+        if boot[510] != 0x55 or boot[511] != 0xAA:
+            raise SegaError('NTFS volume has a bad boot signature')
+        sector_size, = struct.unpack_from('<H', boot, 11)
+        if sector_size < 512 or sector_size > 4096 or sector_size & (sector_size - 1):
+            raise SegaError('unsupported NTFS sector size')
+        spc_raw = boot[13]
+        if spc_raw > 128:
+            exponent = 256 - spc_raw
+            if exponent > 12:
+                raise SegaError('unsupported NTFS cluster size')
+            spc = 1 << exponent
+        else:
+            if spc_raw < 1 or spc_raw & (spc_raw - 1):
+                raise SegaError('unsupported NTFS cluster size')
+            spc = spc_raw
+        self.cluster_size = sector_size * spc
+        if self.cluster_size < 512 or self.cluster_size > (1 << 21):
+            raise SegaError('unsupported NTFS cluster size')
+        self.mft_lcn, = struct.unpack_from('<Q', boot, 48)
+        if self.mft_lcn == 0:
+            raise SegaError('NTFS volume has an invalid MFT location')
+        rec_info = struct.unpack_from('<b', boot, 64)[0]
+        if rec_info > 0:
+            self.file_record_size = self.cluster_size * rec_info
+        else:
+            exponent = abs(rec_info)
+            if exponent < 10 or exponent > 12:
+                raise SegaError('unsupported NTFS record size')
+            self.file_record_size = 1 << exponent
+        self.mft_position = self.mft_lcn * self.cluster_size
+        self._mft = None       # (runs, data_size) of MFT record 0's $DATA
+        self._records = {}
+
+    # -- MFT ---------------------------------------------------------------
+
+    def read_record(self, n):
+        rec = self._records.get(n)
+        if rec is None:
+            rec = self._load_record(n)
+            if len(self._records) >= MAX_CACHED_RECORDS:
+                self._records.clear()
+            self._records[n] = rec
+        return rec
+
+    def _mft_data(self):
+        if self._mft is None:
+            rec0 = self._load_record(0)
+            attr = None
+            for a in self._raw_attributes(rec0):
+                if a.ty == 0x80 and a.name == '' and a.nonres:
+                    attr = a
+                    break
+            if attr is None:
+                raise SegaError('MFT record 0 has no non-resident $DATA')
+            runs, data_size = self._parse_runs(attr)
+            self._mft = (runs, data_size)
+        return self._mft
+
+    def _load_record(self, n):
+        if n == 0:
+            pos = self.mft_position
+        else:
+            runs, _ = self._mft_data()
+            target = n * self.file_record_size
+            pos = None
+            for (fo, length, disk) in runs:
+                if fo <= target < fo + length:
+                    if disk is None:
+                        raise SegaError(f'MFT record {n} is in a sparse run')
+                    pos = disk + (target - fo)
+                    break
+            if pos is None:
+                raise SegaError(f'MFT record {n} is out of range')
+        data = bytearray(self.reader.read_exact_at(pos, self.file_record_size))
+        if data[:4] != b'FILE':
+            raise SegaError(f'MFT record {n} has a bad signature')
+        self._fixup(data)
+        return bytes(data)
+
+    @staticmethod
+    def _fixup(data):
+        """Apply the NTFS update-sequence fixup array to a record."""
+        usa_off, usa_cnt = struct.unpack_from('<HH', data, 4)
+        if usa_cnt < 1:
+            raise SegaError('record has an invalid update sequence count')
+        usn = struct.unpack_from('<H', data, usa_off)[0]
+        if usa_off + usa_cnt * 2 > len(data):
+            raise SegaError('record update sequence array is truncated')
+        if (usa_cnt - 1) * SECTOR > len(data):
+            raise SegaError('record update sequence exceeds the record')
+        for i in range(usa_cnt - 1):
+            pos = SECTOR * (i + 1) - 2
+            new = struct.unpack_from('<H', data, usa_off + 2 + i * 2)[0]
+            if struct.unpack_from('<H', data, pos)[0] != usn:
+                raise SegaError('record update sequence number mismatch')
+            data[pos:pos + 2] = struct.pack('<H', new)
+
+    # -- attributes ----------------------------------------------------------
+
+    def _raw_attributes(self, rec):
+        first_attr, = struct.unpack_from('<H', rec, 20)
+        data_size, = struct.unpack_from('<I', rec, 24)
+        end = min(data_size, len(rec))
+        off = first_attr
+        while off + 16 <= end:
+            ty, length = struct.unpack_from('<II', rec, off)
+            if ty == 0xFFFFFFFF:
+                break
+            if length < 16 or off + length > end:
+                raise SegaError('NTFS attribute has an invalid length')
+            nonres = rec[off + 8]
+            name_len = rec[off + 9]
+            name_off, = struct.unpack_from('<H', rec, off + 10)
+            flags, = struct.unpack_from('<H', rec, off + 12)
+            inst, = struct.unpack_from('<H', rec, off + 14)
+            if name_len:
+                if name_off + name_len * 2 > length:
+                    raise SegaError('NTFS attribute name is truncated')
+                name = rec[off + name_off:off + name_off + name_len * 2] \
+                    .decode('utf-16-le', 'replace')
+            else:
+                name = ''
+            yield _RawAttr(off, ty, length, nonres, name, flags, inst, rec)
+            off += length
+
+    def _parse_runs(self, attr):
+        """Parse a non-resident attribute's data runs."""
+        runs_off, = struct.unpack_from('<H', attr.rec, attr.off + 32)
+        data_size, = struct.unpack_from('<Q', attr.rec, attr.off + 48)
+        off = attr.off + runs_off
+        end = attr.off + attr.length
+        if off > end:
+            raise SegaError('NTFS data run offset is out of bounds')
+        runs = []
+        lcn = 0
+        file_off = 0
+        while off < end:
+            header = attr.rec[off]
+            off += 1
+            if header == 0:
+                break
+            len_bytes = header & 0xF
+            vcn_bytes = (header >> 4) & 0xF
+            if len_bytes > 8 or vcn_bytes > 8:
+                raise SegaError('NTFS data run has an invalid header')
+            cluster_count = int.from_bytes(attr.rec[off:off + len_bytes],
+                                           'little')
+            off += len_bytes
+            delta = int.from_bytes(attr.rec[off:off + vcn_bytes], 'little',
+                                   signed=True)
+            off += vcn_bytes
+            if cluster_count == 0:
+                raise SegaError('NTFS data run has zero clusters')
+            length = cluster_count * self.cluster_size
+            if delta != 0:
+                lcn += delta
+                runs.append((file_off, length, lcn * self.cluster_size))
+            else:
+                runs.append((file_off, length, None))
+            file_off += length
+        return runs, data_size
+
+    def _value_from_attr(self, attr):
+        if attr.flags & 0x4001:   # COMPRESSED | ENCRYPTED
+            raise SegaError(
+                'compressed or encrypted NTFS data is not supported')
+        if not attr.nonres:
+            vlen, = struct.unpack_from('<I', attr.rec, attr.off + 16)
+            voff, = struct.unpack_from('<H', attr.rec, attr.off + 20)
+            data = attr.rec[attr.off + voff: attr.off + voff + vlen]
+            if len(data) < vlen:
+                raise SegaError('resident NTFS attribute value is truncated')
+            return ResidentValue(data)
+        runs, data_size = self._parse_runs(attr)
+        return RunsValue(data_size, runs, self.reader)
+
+    def find_value(self, mft, ty, name):
+        """Value of attribute (``ty``, ``name``) of MFT record ``mft``.
+
+        Handles attributes that live in other MFT records and are only
+        reachable through the record's $ATTRIBUTE_LIST, including values
+        split across several connected attribute entries.
+        """
+        rec = self.read_record(mft)
+        attrs = list(self._raw_attributes(rec))
+        direct = next((a for a in attrs
+                       if a.ty == ty and a.name == name), None)
+        if direct is not None:
+            return self._value_from_attr(direct)
+        alist = next((a for a in attrs if a.ty == 0x20), None)
+        if alist is None:
+            raise SegaError(
+                f'NTFS attribute {ty:#x} ({name or "unnamed"}) not found')
+        entries = self._alist_entries(alist)
+        first_idx = None
+        for i, e in enumerate(entries):
+            if e['ty'] == ty and e['name'] == name and e['base'] != mft:
+                first_idx = i
+                break
+        if first_idx is None:
+            raise SegaError(
+                f'NTFS attribute {ty:#x} ({name or "unnamed"}) not found')
+
+        inst = entries[first_idx]['inst']
+        segments = []
+        total = None
+        for e in entries[first_idx:]:
+            if e['base'] == mft:
+                break
+            if segments and (e['ty'] != ty or e['inst'] != inst):
+                break
+            base_rec = self.read_record(e['base'])
+            ba = self._find_attr_in(base_rec, ty, inst)
+            if not ba.nonres:
+                if not segments:
+                    return self._value_from_attr(ba)
+                raise SegaError('connected NTFS attribute is resident')
+            runs, data_size = self._parse_runs(ba)
+            if total is None:
+                total = data_size
+            span = sum(r[1] for r in runs)
+            segments.append((span, RunsValue(span, runs, self.reader)))
+        if len(segments) == 1:
+            return RunsValue(total, segments[0][1].runs, self.reader)
+        return StitchedValue(segments, total)
+
+    def _find_attr_in(self, rec, ty, inst):
+        for a in self._raw_attributes(rec):
+            if a.ty == ty and a.inst == inst:
+                return a
+        raise SegaError('an attribute list entry points at a missing attribute')
+
+    def _alist_entries(self, alist):
+        value = self._value_from_attr(alist)
+        data = read_value_exact(value, 0, value.len)
+        entries = []
+        off = 0
+        n = len(data)
+        while off + 26 <= n:
+            ty, entry_len = struct.unpack_from('<IH', data, off)
+            name_len = data[off + 6]
+            name_off = data[off + 7]
+            lowest_vcn, = struct.unpack_from('<q', data, off + 8)
+            base_ref, = struct.unpack_from('<Q', data, off + 16)
+            inst, = struct.unpack_from('<H', data, off + 24)
+            if entry_len < 26 or off + entry_len > n:
+                raise SegaError('attribute list entry has an invalid length')
+            if name_len:
+                if name_off + name_len * 2 > entry_len:
+                    raise SegaError('attribute list entry name is truncated')
+                name = data[off + name_off:off + name_off + name_len * 2] \
+                    .decode('utf-16-le', 'replace')
+            else:
+                name = ''
+            entries.append({'ty': ty, 'name': name, 'vcn': lowest_vcn,
+                            'base': base_ref & 0xFFFFFFFFFFFF, 'inst': inst})
+            off += entry_len
+        return entries
+
+    # -- directories ----------------------------------------------------------
+
+    def directory_entries(self, mft):
+        """Yield ``(child_mft, key_bytes)`` for every entry of a directory."""
+        rec = self.read_record(mft)
+        root = None
+        for a in self._raw_attributes(rec):
+            if a.ty == 0x90 and a.name == '$I30':
+                root = a
+                break
+        if root is None:
+            raise SegaError('directory has no $INDEX_ROOT')
+        if root.nonres:
+            raise SegaError('$INDEX_ROOT is unexpectedly non-resident')
+        vlen, = struct.unpack_from('<I', root.rec, root.off + 16)
+        voff, = struct.unpack_from('<H', root.rec, root.off + 20)
+        val = root.rec[root.off + voff: root.off + voff + vlen]
+        if len(val) < 32:
+            raise SegaError('$INDEX_ROOT is truncated')
+        rec_size, = struct.unpack_from('<I', val, 8)
+        ent_off, idx_size, _alloc, node_flags = \
+            struct.unpack_from('<IIIB', val, 16)
+        if rec_size < 512 or rec_size > (1 << 20):
+            raise SegaError('invalid index record size')
+        # The crate semantics: entries run from 16+entries_offset to
+        # 16+index_size (index_size is the total node size).
+        if idx_size < ent_off or 16 + idx_size > len(val):
+            raise SegaError('$INDEX_ROOT node exceeds its attribute value')
+        large = bool(node_flags & 1)
+        alloc = self.find_value(mft, 0xA0, '$I30') if large else None
+        yield from self._walk_index(val, 16 + ent_off, idx_size - ent_off,
+                                    rec_size, alloc, 0)
+
+    def _walk_index(self, node, start, size, rec_size, alloc, depth):
+        if depth > 64:
+            raise SegaError('directory index tree is too deep')
+        pos = start
+        end = start + size
+        while pos + 16 <= end:
+            entry_len, key_len = struct.unpack_from('<HH', node, pos + 8)
+            flags = node[pos + 12]
+            if entry_len < 16 or pos + entry_len > end:
+                raise SegaError('index entry has an invalid length')
+            has_subnode = bool(flags & 1)
+            is_last = bool(flags & 2)
+            if has_subnode:
+                if alloc is None:
+                    raise SegaError('index entry has a subnode but the '
+                                    'directory has no $INDEX_ALLOCATION')
+                vcn_at = max(pos + entry_len - 8, pos + 16)
+                vcn, = struct.unpack_from('<q', node, vcn_at)
+                sub = self._index_record(alloc, rec_size, vcn)
+                se, si, _sa, _sf = struct.unpack_from('<IIIB', sub, 24)
+                if si < se or 24 + si > len(sub):
+                    raise SegaError('index allocation node is truncated')
+                yield from self._walk_index(sub, 24 + se, si - se, rec_size,
+                                            alloc, depth + 1)
+            if not is_last and key_len > 0:
+                fileref, = struct.unpack_from('<Q', node, pos)
+                yield (fileref & 0xFFFFFFFFFFFF,
+                       node[pos + 16:pos + 16 + key_len])
+            if is_last:
+                return
+            pos += entry_len
+
+    def _index_record(self, alloc, rec_size, vcn):
+        if vcn < 0:
+            raise SegaError('index record has a negative VCN')
+        data = read_value_exact(alloc, vcn * self.cluster_size, rec_size)
+        if data[:4] != b'INDX':
+            raise SegaError('index allocation record has a bad signature')
+        record_vcn, = struct.unpack_from('<q', data, 16)
+        if record_vcn != vcn:
+            raise SegaError('index allocation record VCN mismatch')
+        data = bytearray(data)
+        self._fixup(data)
+        return bytes(data)
+
+    # -- scanning -------------------------------------------------------------
+
+    def scan(self):
+        """Walk the whole volume; return ``(entries, warnings)``."""
+        warnings = []
+        found = {}
+        stack = [('', 5)]
+        visited = {5}
+        while stack:
+            parent_path, mft = stack.pop()
+            try:
+                dir_entries = list(self.directory_entries(mft))
+            except SegaError as exc:
+                warnings.append(
+                    f'skipping directory "{parent_path or "/"}": {exc}')
+                continue
+            for child_mft, key in dir_entries:
+                try:
+                    name, is_dir, size, namespace = parse_file_name(key)
+                except SegaError:
+                    continue
+                if name in ('.', '..') or name.startswith('$'):
+                    continue
+                if namespace == 2:      # DOS namespace
+                    continue
+                full = f'{parent_path}/{name}' if parent_path else name
+                found[full.lower()] = Entry(full, is_dir, size, mft=child_mft)
+                if is_dir and child_mft not in visited:
+                    visited.add(child_mft)
+                    stack.append((full, child_mft))
+        return list(found.values()), warnings
+
+
+def parse_file_name(key):
+    """Parse a $FILE_NAME index key into (name, is_dir, size, namespace)."""
+    if len(key) < 68:
+        raise SegaError('$FILE_NAME key is too short')
+    size, = struct.unpack_from('<Q', key, 48)
+    attrs, = struct.unpack_from('<I', key, 56)
+    name_len = key[64]
+    namespace = key[65]
+    if len(key) < 66 + name_len * 2:
+        raise SegaError('$FILE_NAME name is truncated')
+    name = key[66:66 + name_len * 2].decode('utf-16-le', 'replace')
+    return name, bool(attrs & NTFS_IS_DIRECTORY), size, namespace
+
+
+class Entry:
+    __slots__ = ('path', 'is_dir', 'size', 'mft', 'stream')
+
+    def __init__(self, path, is_dir, size, mft=None, stream=None):
+        self.path = path
+        self.is_dir = is_dir
+        self.size = size
+        self.mft = mft          # NTFS: MFT record of the file
+        self.stream = stream    # exFAT: (first_cluster, length, no_fat_chain)
+
+
+# ---------------------------------------------------------------------------
+# Dynamic VHD layers.
+# ---------------------------------------------------------------------------
+
+def sector_runs(bitmap, start, length):
+    """Split [start, start+length) into (run_start, run_end, present)."""
+    end = start + length
+
+    def present(sector):
+        byte = sector >> 3
+        if byte >= len(bitmap):
+            return False
+        return (bitmap[byte] >> (7 - (sector & 7))) & 1 == 1
+
+    runs = []
+    run_start = start
+    sector = start // SECTOR
+    state = present(sector)
+    while True:
+        sector += 1
+        boundary = sector * SECTOR
+        if boundary >= end:
+            runs.append((run_start, end, state))
+            return runs
+        # Skip whole bitmap bytes that match the current state.
+        if sector % 8 == 0:
+            want = 0xFF if state else 0x00
+            while ((sector + 8) * SECTOR <= end
+                   and (bitmap[sector >> 3] if (sector >> 3) < len(bitmap)
+                        else 0) == want):
+                sector += 8
+            if sector * SECTOR >= end:
+                runs.append((run_start, end, state))
+                return runs
+        nxt = present(sector)
+        if nxt != state:
+            runs.append((run_start, sector * SECTOR, state))
+            run_start = sector * SECTOR
+            state = nxt
+
+
+class _Layer:
+    __slots__ = ('disk_type', 'disk_size', 'block_size', 'bitmap_size',
+                 'bat', 'runs', 'run_starts', 'is_resident', 'resident')
+
+
+class VhdStack:
+    """The internal_0..9.vhd layers of an APP container, read as one disk."""
+
+    def __init__(self, container):
+        self.container = container
+        ntfs = Ntfs(container)
+        self.cluster_size = ntfs.cluster_size
+        try:
+            root = list(ntfs.directory_entries(5))
+        except SegaError as exc:
+            raise SegaError(
+                f'cannot read the container root directory: {exc}') from exc
+        named = []
+        for child_mft, key in root:
+            try:
+                name, is_dir, _size, namespace = parse_file_name(key)
+            except SegaError:
+                continue
+            if not is_dir:
+                named.append((name, namespace, child_mft))
+        self.layers = []
+        for n in range(10):
+            target = f'internal_{n}.vhd'
+            cands = [(ns, m) for (name, ns, m) in named
+                     if name.lower() == target]
+            if not cands:
+                continue
+            cands.sort(key=lambda t: 1 if t[0] == 2 else 0)
+            self.layers.append(self._probe_layer(ntfs, cands[0][1]))
+        if not self.layers:
+            raise SegaError('container has no internal_N.vhd layers')
+        self.total_size = self.layers[-1].disk_size
+        self._bitmaps = {}
+
+    def _probe_layer(self, ntfs, mft):
+        value = ntfs.find_value(mft, 0x80, '')
+        vhd_size = value.len
+        if vhd_size < 512:
+            raise SegaError(f'VHD file is too small ({vhd_size} bytes)')
+        layer = _Layer()
+        layer.is_resident = isinstance(value, ResidentValue)
+        layer.resident = value.data if layer.is_resident else b''
+        layer.runs = []
+        layer.run_starts = []
+        if not layer.is_resident:
+            if not isinstance(value, RunsValue):
+                raise SegaError(
+                    'VHD file data is spread over an attribute list')
+            vcn = 0
+            for (_fo, length, disk) in value.runs:
+                clusters = length // self.cluster_size
+                if disk is not None:
+                    layer.runs.append((vcn, clusters, disk))
+                    layer.run_starts.append(vcn)
+                vcn += clusters
+            if not layer.runs:
+                raise SegaError('VHD file has no data runs')
+        footer = read_value_exact(value, vhd_size - 512, 512)
+        if footer[:8] != b'conectix':
+            raise SegaError('VHD file has no footer signature')
+        data_offset, = struct.unpack_from('>Q', footer, 16)
+        layer.disk_size, = struct.unpack_from('>Q', footer, 48)
+        layer.disk_type, = struct.unpack_from('>I', footer, 60)
+        if layer.disk_type not in (2, 3, 4):
+            raise SegaError(f'unknown VHD disk type {layer.disk_type}')
+        if layer.disk_size == 0:
+            raise SegaError('VHD file reports zero size')
+        layer.block_size = 0
+        layer.bitmap_size = 0
+        layer.bat = ()
+        if layer.disk_type != 2:
+            header = read_value_exact(value, data_offset, 1024)
+            if header[:8] != b'cxsparse':
+                raise SegaError('VHD dynamic header signature missing')
+            table_offset, = struct.unpack_from('>Q', header, 16)
+            max_entries, = struct.unpack_from('>I', header, 28)
+            layer.block_size, = struct.unpack_from('>I', header, 32)
+            if layer.block_size == 0 or layer.block_size % SECTOR:
+                raise SegaError('VHD has an invalid block size')
+            if max_entries == 0 or max_entries > (1 << 28):
+                raise SegaError('VHD block allocation table is invalid')
+            sectors = layer.block_size // SECTOR
+            layer.bitmap_size = ((sectors + 7) // 8 + 511) // 512 * 512
+            bat_data = read_value_exact(value, table_offset, max_entries * 4)
+            layer.bat = struct.unpack(f'>{max_entries}I', bat_data)
+        return layer
+
+    # -- reading ----------------------------------------------------------
+
+    def read_at(self, offset, n):
+        if offset >= self.total_size or n <= 0:
+            return b''
+        n = min(n, self.total_size - offset)
+        out = bytearray(n)
+        self._read_layer(len(self.layers) - 1, offset, out, 0, n)
+        return bytes(out)
+
+    def _read_layer(self, layer_index, offset, out, base, length):
+        layer = self.layers[layer_index]
+        if layer.disk_type == 2:      # fixed disk: data is used as-is
+            self._read_raw_into(layer_index, offset, out, base, length)
+            return
+        block_size = layer.block_size
+        done = 0
+        while done < length:
+            pos = offset + done
+            block_index = pos // block_size
+            in_block = pos % block_size
+            chunk_len = min(block_size - in_block, length - done)
+            bat_entry = (layer.bat[block_index]
+                         if block_index < len(layer.bat) else BAT_UNUSED)
+            if bat_entry == BAT_UNUSED:
+                self._read_parent(layer_index, pos, out, base + done,
+                                  chunk_len)
+            else:
+                block_offset = bat_entry * SECTOR
+                bitmap = self._get_bitmap(layer_index, block_index,
+                                          block_offset, layer.bitmap_size)
+                for (start, end, present) in sector_runs(bitmap, in_block,
+                                                         chunk_len):
+                    # sector_runs returns block-absolute offsets; the chunk
+                    # view starts at in_block.
+                    dst_off = base + done + (start - in_block)
+                    if present:
+                        self._read_raw_into(
+                            layer_index,
+                            block_offset + layer.bitmap_size + start,
+                            out, dst_off, end - start)
+                    else:
+                        self._read_parent(
+                            layer_index, pos - in_block + start,
+                            out, dst_off, end - start)
+            done += chunk_len
+
+    def _read_parent(self, layer_index, offset, out, base, length):
+        if layer_index == 0:
+            out[base:base + length] = b'\0' * length
+        else:
+            self._read_layer(layer_index - 1, offset, out, base, length)
+
+    def _get_bitmap(self, layer_index, block_index, block_offset,
+                    bitmap_size):
+        key = (layer_index, block_index)
+        bm = self._bitmaps.get(key)
+        if bm is None:
+            if len(self._bitmaps) >= MAX_CACHED_BITMAPS:
+                self._bitmaps.clear()
+            bm = bytearray(bitmap_size)
+            self._read_raw_into(layer_index, block_offset, bm, 0,
+                                bitmap_size)
+            bm = bytes(bm)
+            self._bitmaps[key] = bm
+        return bm
+
+    def _read_raw_into(self, layer_index, offset, out, base, length):
+        """Read raw bytes of one layer, mapped through its NTFS data runs."""
+        layer = self.layers[layer_index]
+        if layer.is_resident:
+            avail = max(0, len(layer.resident) - offset)
+            n = min(avail, length)
+            if n > 0:
+                out[base:base + n] = layer.resident[offset:offset + n]
+            if n < length:
+                out[base + n:base + length] = b'\0' * (length - n)
+            return
+        if offset < 0:
+            raise SegaError('VHD offset is negative')
+        cs = self.cluster_size
+        runs = layer.runs
+        starts = layer.run_starts
+        done = 0
+        cur = offset
+        while done < length:
+            cluster_index = cur // cs
+            in_cluster = cur % cs
+            idx = bisect.bisect_right(starts, cluster_index) - 1
+            if idx < 0:
+                raise SegaError('VHD offset precedes the first data run')
+            vcn_start, clusters, disk = runs[idx]
+            if cluster_index >= vcn_start + clusters:
+                raise SegaError(
+                    'VHD offset falls in a sparse gap of its VHD file')
+            cluster_in_run = cluster_index - vcn_start
+            remaining = (vcn_start + clusters) * cs - cur
+            chunk_len = min(length - done, remaining)
+            physical = disk + cluster_in_run * cs + in_cluster
+            chunk = self.container.read_exact_at(physical, chunk_len)
+            out[base + done: base + done + chunk_len] = chunk
+            done += chunk_len
+            cur += chunk_len
+
+
+# ---------------------------------------------------------------------------
+# Partition detection.
+# ---------------------------------------------------------------------------
+
+def find_ntfs_partition(stack):
+    """Byte offset of the NTFS partition inside the VHD stack."""
+    mbr = stack.read_at(0, 512)
+    mbr = mbr + b'\0' * (512 - len(mbr))
+    if mbr[510] != 0x55 or mbr[511] != 0xAA:
+        if mbr[3:7] == b'NTFS':
+            return 0
+        gpt = stack.read_at(512, 512)
+        gpt = gpt + b'\0' * (512 - len(gpt))
+        if gpt[:8] == b'EFI PART':
+            entries_lba, = struct.unpack_from('<Q', gpt, 72)
+            num_entries, = struct.unpack_from('<I', gpt, 80)
+            entry_size, = struct.unpack_from('<I', gpt, 84)
+            if entry_size < 128 or entry_size > 4096:
+                raise SegaError('GPT entry table has an invalid entry size')
+            for i in range(min(num_entries, 1024)):
+                entry = stack.read_at(entries_lba * 512 + i * entry_size,
+                                      entry_size)
+                entry = entry + b'\0' * (entry_size - len(entry))
+                if entry[:16] == b'\0' * 16:
+                    continue
+                first_lba, = struct.unpack_from('<Q', entry, 32)
+                return first_lba * 512
+        raise SegaError('could not find an NTFS partition table')
+    for i in range(4):
+        off = 446 + i * 16
+        ptype = mbr[off + 4]
+        start_lba, = struct.unpack_from('<I', mbr, off + 8)
+        if ptype in (0x07, 0x17):
+            return start_lba * 512
+    for i in range(4):
+        off = 446 + i * 16
+        ptype = mbr[off + 4]
+        start_lba, = struct.unpack_from('<I', mbr, off + 8)
+        if ptype != 0 and start_lba > 0:
+            partition_offset = start_lba * 512
+            boot = stack.read_at(partition_offset, 512)
+            if boot[3:7] == b'NTFS':
+                return partition_offset
+    raise SegaError('no NTFS partition found in the VHD stack')
+
+
+class PartitionReader:
+    """Reads a partition inside the VHD stack at a fixed byte offset."""
+
+    def __init__(self, stack):
+        self.stack = stack
+        self.offset = find_ntfs_partition(stack)
+
+    def read_at(self, offset, n):
+        return self.stack.read_at(self.offset + offset, n)
+
+    def read_exact_at(self, offset, n):
+        data = self.read_at(offset, n)
+        if len(data) < n:
+            raise SegaError('partition data ends early')
+        return data
+
+
+def find_exfat_partition(container):
+    """Byte offset of the exFAT partition inside the container."""
+    head = container.read_at(0, 512)
+    head = head + b'\0' * (512 - len(head))
+    if head[3:11] == b'EXFAT   ':
+        return 0
+
+    def check(offset):
+        if offset <= 0:
+            return False
+        boot = container.read_at(offset, 512)
+        return len(boot) >= 11 and boot[3:11] == b'EXFAT   '
+
+    if head[510] == 0x55 and head[511] == 0xAA:
+        for i in range(4):
+            off = 446 + i * 16
+            ptype = head[off + 4]
+            start_lba, = struct.unpack_from('<I', head, off + 8)
+            if ptype in (0x07, 0x17, 0x0C) and start_lba > 0:
+                if check(start_lba * 512):
+                    return start_lba * 512
+        for i in range(4):
+            off = 446 + i * 16
+            ptype = head[off + 4]
+            start_lba, = struct.unpack_from('<I', head, off + 8)
+            if ptype != 0 and start_lba > 0:
+                if check(start_lba * 512):
+                    return start_lba * 512
+
+    gpt = container.read_at(512, 512)
+    gpt = gpt + b'\0' * (512 - len(gpt))
+    if gpt[:8] == b'EFI PART':
+        entries_lba, = struct.unpack_from('<Q', gpt, 72)
+        num_entries, = struct.unpack_from('<I', gpt, 80)
+        entry_size, = struct.unpack_from('<I', gpt, 84)
+        for i in range(min(num_entries, 128)):
+            entry = container.read_at(entries_lba * 512 + i * entry_size,
+                                      entry_size)
+            entry = entry + b'\0' * (entry_size - len(entry))
+            if entry[:16] == b'\0' * 16:
+                continue
+            first_lba, = struct.unpack_from('<Q', entry, 32)
+            if check(first_lba * 512):
+                return first_lba * 512
+    raise SegaError('could not find an exFAT partition in the container')
+
+
+# ---------------------------------------------------------------------------
+# exFAT (OPTION containers).
+# ---------------------------------------------------------------------------
+
+class _NullStream:
+    def read_at(self, offset, n):
+        return b''
+
+
+class _ClusterFile:
+    """A byte range spread over an exFAT cluster chain."""
+    __slots__ = ('vol', 'chain', 'data_len')
+
+    def __init__(self, vol, chain, data_len):
+        self.vol = vol
+        self.chain = chain
+        self.data_len = data_len
+
+    def read_at(self, offset, n):
+        if offset >= self.data_len or n <= 0:
+            return b''
+        want = min(n, self.data_len - offset)
+        out = bytearray()
+        cs = self.vol.cluster_size
+        cur = offset
+        while len(out) < want:
+            idx = cur // cs
+            if idx >= len(self.chain):
+                break
+            pos = self.vol.cluster_offset(self.chain[idx]) + cur % cs
+            take = min(want - len(out), cs - cur % cs)
+            chunk = self.vol.container.read_at(self.vol.part_offset + pos,
+                                               take)
+            if not chunk:
+                break
+            out += chunk
+            cur += len(chunk)
+        return bytes(out)
+
+
+class ExFat:
+    """Read-only exFAT volume inside an OPTION container."""
+
+    def __init__(self, container):
+        self.container = container
+        self.part_offset = find_exfat_partition(container)
+        boot = container.read_exact_at(self.part_offset, 512)
+        if boot[3:11] != b'EXFAT   ':
+            raise SegaError('not an exFAT volume')
+        volume_flags, = struct.unpack_from('<H', boot, 106)
+        bps_shift = boot[108]
+        spc_shift = boot[109]
+        num_fats = boot[110]
+        if not (9 <= bps_shift <= 12):
+            raise SegaError('invalid exFAT bytes-per-sector shift')
+        if spc_shift > 25 - bps_shift:
+            raise SegaError('invalid exFAT sectors-per-cluster shift')
+        if num_fats not in (1, 2):
+            raise SegaError('invalid exFAT FAT count')
+        active = bool(volume_flags & 1)
+        if (active and num_fats != 2) or (not active and num_fats != 1):
+            raise SegaError(
+                'exFAT active-FAT flag does not match the FAT count')
+        self.bps = 1 << bps_shift
+        self.spc = 1 << spc_shift
+        self.cluster_size = self.bps * self.spc
+        self.fat_offset, = struct.unpack_from('<I', boot, 80)
+        self.fat_length, = struct.unpack_from('<I', boot, 84)
+        self.cluster_heap_offset, = struct.unpack_from('<I', boot, 88)
+        self.cluster_count, = struct.unpack_from('<I', boot, 92)
+        self.root_cluster, = struct.unpack_from('<I', boot, 96)
+        if self.cluster_count == 0:
+            raise SegaError('invalid exFAT cluster count')
+        if self.cluster_count > (1 << 28):
+            raise SegaError('exFAT cluster count is implausibly large')
+        if not (2 <= self.root_cluster <= self.cluster_count + 1):
+            raise SegaError('invalid exFAT root cluster')
+        fat_index = 1 if active else 0
+        fat_pos = self.part_offset \
+            + (self.fat_offset + self.fat_length * fat_index) * self.bps
+        fat_raw = container.read_exact_at(fat_pos, self.cluster_count * 4)
+        # array('I') uses the machine's native byte order (little-endian on
+        # every platform this tool runs on).
+        self.fat = array('I')
+        self.fat.frombytes(fat_raw)
+
+    def cluster_offset(self, cluster):
+        if cluster < 2 or cluster - 2 >= self.cluster_count:
+            raise SegaError(f'invalid exFAT cluster {cluster}')
+        sector = self.cluster_heap_offset + self.spc * (cluster - 2)
+        return sector * self.bps
+
+    def chain(self, first):
+        out = []
+        c = first
+        n = len(self.fat)
+        while 2 <= c < n and self.fat[c] != 0xFFFFFFF7:
+            out.append(c)
+            if len(out) > self.cluster_count:
+                raise SegaError('exFAT cluster chain contains a loop')
+            c = self.fat[c]
+        return out
+
+    def open_stream(self, first_cluster, data_length, no_fat_chain):
+        if first_cluster == 0:
+            return _NullStream()
+        if no_fat_chain:
+            count = (data_length + self.cluster_size - 1) // self.cluster_size
+            chain = list(range(first_cluster, first_cluster + count))
+        else:
+            chain = self.chain(first_cluster)
+            if not chain:
+                raise SegaError(
+                    f'exFAT cluster chain starting at {first_cluster} '
+                    'is empty')
+            if data_length > self.cluster_size * len(chain):
+                raise SegaError('exFAT data length exceeds its cluster chain')
+        return _ClusterFile(self, chain, data_length)
+
+    def _read_all(self, stream, limit):
+        out = bytearray()
+        off = 0
+        while off < limit:
+            chunk = stream.read_at(off, min(CHUNK, limit - off))
+            if not chunk:
+                break
+            out += chunk
+            off += len(chunk)
+        if len(out) < limit:
+            raise SegaError('exFAT stream ends early')
+        return bytes(out)
+
+    def _parse_dir_items(self, data, is_root):
+        """Parse 32-byte directory entries; return item tuples."""
+        items = []
+        pos = 0
+        n = len(data)
+        while pos + 32 <= n:
+            t = data[pos]
+            ent = data[pos:pos + 32]
+            pos += 32
+            if 0 < t < 0x80:
+                continue                    # unused entry
+            if t < 0x81:
+                break                       # end of directory
+            if t & 0x40:
+                raise SegaError(
+                    'secondary exFAT directory entry at primary position')
+            if t == 0x85:
+                secondary_count = ent[1]
+                if secondary_count < 2:
+                    raise SegaError(
+                        'exFAT file entry without stream or name')
+                file_attrs, = struct.unpack_from('<H', ent, 4)
+                is_dir = bool(file_attrs & 0x10)
+                if pos + 32 > n:
+                    raise SegaError('truncated exFAT stream extension')
+                se = data[pos:pos + 32]
+                pos += 32
+                if se[0] != 0xC0:
+                    raise SegaError('expected exFAT stream extension entry')
+                se_flags = se[1]
+                name_length = se[3]
+                valid_len, = struct.unpack_from('<Q', se, 8)
+                first_cluster, = struct.unpack_from('<I', se, 20)
+                data_len, = struct.unpack_from('<Q', se, 24)
+                if (first_cluster == 0 and data_len != 0) or first_cluster < 2:
+                    raise SegaError('invalid exFAT stream extension')
+                if not (se_flags & 1):
+                    raise SegaError(
+                        'exFAT stream extension lacks the '
+                        'allocation-possible flag')
+                if name_length == 0:
+                    raise SegaError('exFAT stream without a name length')
+                if valid_len > data_len:
+                    raise SegaError(
+                        'exFAT valid data length exceeds data length')
+                if is_dir and valid_len != data_len:
+                    raise SegaError('invalid exFAT directory stream length')
+                no_fat_chain = bool(se_flags & 2)
+                name_count = secondary_count - 1
+                if name_count != (name_length + 14) // 15:
+                    raise SegaError(
+                        'exFAT file name entry count does not match')
+                chunks = []
+                byte_len = 2 * name_length
+                for _ in range(name_count):
+                    if pos + 32 > n:
+                        raise SegaError('truncated exFAT file name entry')
+                    ne = data[pos:pos + 32]
+                    pos += 32
+                    if ne[0] != 0xC1:
+                        raise SegaError('expected exFAT file name entry')
+                    if ne[1] & 1:
+                        raise SegaError(
+                            'exFAT file name entry has the '
+                            'allocation-possible flag set')
+                    take = min(30, byte_len)
+                    chunks.append(ne[2:2 + take])
+                    byte_len -= take
+                try:
+                    name = b''.join(chunks).decode('utf-16-le')
+                except UnicodeDecodeError:
+                    raise SegaError('invalid exFAT file name encoding') \
+                        from None
+                items.append((name, is_dir, valid_len, first_cluster,
+                              data_len, no_fat_chain))
+            elif is_root and t in (0x81, 0x82, 0x83, 0xA0):
+                continue        # allocation bitmap / upcase / label / GUID
+            else:
+                raise SegaError(
+                    f'unexpected exFAT directory entry type {t:#04x}')
+        return items
+
+    def scan(self):
+        """Walk the whole volume; return ``(entries, warnings)``."""
+        self.warnings = []
+        entries = []
+        chain = self.chain(self.root_cluster)
+        if not chain:
+            raise SegaError('exFAT root cluster chain is empty')
+        root_data = self._read_all(
+            _ClusterFile(self, chain, self.cluster_size * len(chain)),
+            self.cluster_size * len(chain))
+        root_items = self._parse_dir_items(root_data, True)
+        self._walk(root_items, '', entries)
+        return entries, self.warnings
+
+    def _walk(self, items, prefix, entries):
+        for (name, is_dir, valid_len, first_cluster, data_len,
+             no_fat_chain) in items:
+            if not name:
+                self.warnings.append(
+                    f'skipping unnamed entry under "{prefix or "/"}"')
+                continue
+            path = f'{prefix}/{name}' if prefix else name
+            if is_dir:
+                entries.append(Entry(path, True, 0,
+                                     stream=(first_cluster, data_len,
+                                             no_fat_chain)))
+                try:
+                    stream = self.open_stream(first_cluster, data_len,
+                                              no_fat_chain)
+                    data = self._read_all(stream, data_len)
+                    sub = self._parse_dir_items(data, False)
+                except SegaError as exc:
+                    self.warnings.append(f'skipping directory "{path}": {exc}')
+                    continue
+                self._walk(sub, path, entries)
+            else:
+                entries.append(Entry(path, False, valid_len,
+                                     stream=(first_cluster, valid_len,
+                                             no_fat_chain)))
+
+
+# ---------------------------------------------------------------------------
+# Extraction driver.
+# ---------------------------------------------------------------------------
+
+def _safe_join(outdir, rel):
+    if not rel or rel.startswith(('/', '\\')):
+        raise SegaError(f'unsafe path inside container: {rel!r}')
+    parts = []
+    for comp in rel.replace('\\', '/').split('/'):
+        if comp in ('', '.', '..'):
+            raise SegaError(f'unsafe path inside container: {rel!r}')
+        parts.append(comp)
+    return outdir.joinpath(*parts)
+
+
+def _write_stream(stream, entry, dest):
+    with open(dest, 'wb') as f:
+        off = 0
+        size = entry.size
+        while off < size:
+            want = min(CHUNK, size - off)
+            data = bytearray()
+            while len(data) < want:
+                piece = stream.read_at(off + len(data), want - len(data))
+                if not piece:
+                    break
+                data += piece
+            if not data:
+                raise SegaError(
+                    f'{entry.path}: container data ends early '
+                    f'({off} of {size} bytes read)')
+            f.write(data)
+            off += len(data)
+
+
+def extract(path, outdir, progress=None):
+    """Extract a SEGA container into ``outdir``.
+
+    ``progress`` (optional) is called as ``progress(files_done,
+    files_total, bytes_done, bytes_total)`` after every file.
+    Returns ``(files, bytes)``.
+    """
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    container = Container(path)
+
+    if container.container_type == 2:
+        vol = ExFat(container)
+        entries, warnings = vol.scan()
+
+        def reader_for(entry):
+            return vol.open_stream(*entry.stream)
+    else:
+        stack = VhdStack(container)
+        part = PartitionReader(stack)
+        ntfs = Ntfs(part)
+        entries, warnings = ntfs.scan()
+        layouts = {}
+
+        def reader_for(entry):
+            value = layouts.get(entry.mft)
+            if value is None:
+                value = ntfs.find_value(entry.mft, 0x80, '')
+                if len(layouts) >= MAX_CACHED_RECORDS:
+                    layouts.clear()
+                layouts[entry.mft] = value
+            return value
+
+    for w in warnings:
+        print(f'warning: {w}', file=sys.stderr)
+
+    # De-duplicate case-insensitive path collisions (last one wins) and
+    # sort by path.
+    seen = {}
+    for e in entries:
+        seen[e.path.lower()] = e
+    entries = sorted(seen.values(), key=lambda e: e.path)
+
+    files = [e for e in entries if not e.is_dir]
+    total_files = len(files)
+    total_bytes = sum(e.size for e in files)
+    done_files = 0
+    done_bytes = 0
+    for e in entries:
+        dest = _safe_join(outdir, e.path)
+        if e.is_dir:
+            dest.mkdir(parents=True, exist_ok=True)
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _write_stream(reader_for(e), e, dest)
+        done_files += 1
+        done_bytes += e.size
+        if progress is not None:
+            progress(done_files, total_files, done_bytes, total_bytes)
+    return total_files, total_bytes
+
+
+def _make_progress():
+    state = {'last': 0}
+
+    def progress(done, total, done_bytes, total_bytes):
+        if done - state['last'] >= 200 or done == total:
+            state['last'] = done
+            print(f'{done}/{total} files '
+                  f'({done_bytes / 2**20:.1f}/{total_bytes / 2**20:.1f} MiB)',
+                  file=sys.stderr)
+    return progress
+
+
+def main(argv=None):
+    argv = list(sys.argv if argv is None else argv)
+    if len(argv) != 3:
+        print(f'usage: {argv[0]} <container.app|.opt> <output-dir>',
+              file=sys.stderr)
+        return 2
+    try:
+        files, nbytes = extract(argv[1], argv[2], progress=_make_progress())
+    except SegaError as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print('interrupted', file=sys.stderr)
+        return 130
+    print(f'extracted {files} files ({nbytes} bytes)')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

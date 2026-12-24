@@ -1,11 +1,70 @@
 #!/usr/bin/python3
-import sys, subprocess, tempfile, zipfile, tarfile
+import contextlib, io, sys, subprocess, tempfile, time, zipfile, tarfile
 from pathlib import Path
+
+_here = Path(__file__).resolve().parent
+for _cand in (_here, _here.parent / 'lib' / 'crackproof-menu'):
+    if (_cand / 'sega_extract.py').is_file():
+        if str(_cand) not in sys.path:
+            sys.path.insert(0, str(_cand))
+        break
+
+sega_extract = None
+sega_import_error = None
+try:
+    import sega_extract
+except Exception as err:
+    sega_import_error = err
+
+
+def extract_sega(src, folder):
+    """Extract a SEGA container, with a best-effort kdialog progress bar."""
+    try:
+        proc = subprocess.Popen(
+            ['kdialog', '--title', 'crackproof-menu', '--progressbar',
+             f'Extracting {src.name}…', '0'],
+            stdin=subprocess.PIPE, text=True)
+    except Exception:
+        proc = None
+    state = {'total': None, 'last': 0.0}
+
+    def progress(done, total, done_bytes, total_bytes):
+        if proc is None:
+            return
+        try:
+            if state['total'] != total:
+                state['total'] = total
+                proc.stdin.write(f'setMaximum {total}\n')
+            now = time.monotonic()
+            if now - state['last'] >= 0.25 or done == total:
+                state['last'] = now
+                proc.stdin.write(f'setValue {done}\n')
+                proc.stdin.flush()
+        except Exception:
+            pass  # dialog closed; keep extracting
+
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            sega_extract.extract(src, folder, progress=progress)
+    finally:
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+    return err.getvalue()
+
 
 def extract(src):
     dest = src.with_name(src.stem + ' (extracted)')
     if dest.exists() or dest.is_symlink():
         raise ValueError(f'{dest.name} already exists.')
+    sega_log = ''
     with tempfile.TemporaryDirectory(dir=src.parent, prefix='.extract-') as tmp:
         folder = Path(tmp) / 'output'
         folder.mkdir()
@@ -16,6 +75,8 @@ def extract(src):
                     if entry.flag_bits & 1 or path.is_absolute() or '..' in path.parts:
                         raise ValueError('Encrypted or unsafe ZIP entry.')
                 archive.extractall(folder)
+        elif sega_extract is not None and sega_extract.is_container(src):
+            sega_log = extract_sega(src, folder)
         else:
             with tarfile.open(src, 'r:*') as archive:
                 for entry in archive:
@@ -23,14 +84,29 @@ def extract(src):
                         raise ValueError('Links and special files are unsupported.')
                     archive.extract(entry, folder, filter='data')
         folder.rename(dest)
-    return dest
+    return dest, sega_log
+
 
 if __name__ == '__main__':
     try:
-        dest = extract(Path(sys.argv[1]).absolute())
+        dest, sega_log = extract(Path(sys.argv[1]).absolute())
     except Exception as err:
-        msg = 'This file is not a readable ZIP or tar archive. The filename extension alone does not identify the format. Encrypted game packages are unsupported.' if isinstance(err, tarfile.ReadError) else str(err)
+        if isinstance(err, tarfile.ReadError) and sega_extract is None:
+            msg = ('SEGA container support is unavailable '
+                   f'({sega_import_error}). Install the python3 '
+                   '"cryptography" package and re-run install.sh.')
+        elif isinstance(err, tarfile.ReadError):
+            msg = ('This file is not a readable ZIP, tar archive or SEGA '
+                   'container. The filename extension alone does not '
+                   'identify the format.')
+        else:
+            msg = str(err)
         print(msg, file=sys.stderr)
-        subprocess.run(['kdialog','--title','crackproof-menu','--error',msg])
+        subprocess.run(['kdialog', '--title', 'crackproof-menu', '--error', msg])
         sys.exit(1)
-    subprocess.run(['notify-send','crackproof-menu',f'Extracted to {dest.name}'])
+    body = f'Extracted to {dest.name}'
+    skipped = sega_log.count('warning:')
+    if skipped:
+        body += f' ({skipped} malformed entries skipped)'
+        print(sega_log, end='', file=sys.stderr)
+    subprocess.run(['notify-send', 'crackproof-menu', body])
