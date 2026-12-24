@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install crackproof-menu for the current user.  Safe to run again to update.
+# Install unsega for the current user.  Safe to run again to update.
 set -eu
 cd "$(dirname "$0")"
 
@@ -16,18 +16,18 @@ esac
 
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 menus="$data/kio/servicemenus"
-mime="$data/mime/packages/crackproof-menu.xml"
-program="$HOME/.local/bin/crackproof-menu"
-libdir="$HOME/.local/lib/crackproof-menu"
+mime="$data/mime/packages/unsega.xml"
+program="$HOME/.local/bin/unsega"
+libdir="$HOME/.local/lib/unsega"
 
 # Check everything first, so that a failed install changes nothing.
 missing=''
 need() { missing="$missing
   - $1"; }
 
-for file in crackproof-menu sega_extract.py crackproof-menu.xml uninstall.sh \
-            menus/crackproof-menu.desktop.in menus/crackproof-menu-sega.desktop.in \
-            menus/crackproof-menu-sega-multi.desktop.in; do
+for file in unsega sega_extract.py unsega.xml uninstall.sh \
+            menus/unsega-archive.desktop.in menus/unsega-container.desktop.in \
+            menus/unsega-containers.desktop.in; do
   [ -f "$file" ] || die "$file is missing from this folder. Download the project again."
 done
 if [ ! -x /usr/bin/python3 ]; then
@@ -49,10 +49,10 @@ import sys
 sys.exit(any(c in sys.argv[1] for c in '\n\r"\\$\x60%'))
 PY
 
-install -Dm755 crackproof-menu "$program"
+install -Dm755 unsega "$program"
 install -Dm644 sega_extract.py "$libdir/sega_extract.py"
 install -Dm755 uninstall.sh "$libdir/uninstall.sh"
-install -Dm644 crackproof-menu.xml "$mime"
+install -Dm644 unsega.xml "$mime"
 mkdir -p "$menus"
 /usr/bin/python3 - "$program" "$menus" <<'PY'
 import sys
@@ -63,12 +63,19 @@ for template in Path('menus').glob('*.desktop.in'):
     target.write_text(template.read_text().replace('@PROGRAM@', program))
     target.chmod(0o755)
 PY
-# Entries from older versions, replaced by crackproof-menu-sega.desktop.
-rm -f "$menus/crackproof-menu-app.desktop" "$menus/crackproof-menu-opt.desktop"
+# Before it was renamed, this project was installed as "crackproof-menu".
+old=crackproof-menu
+rm -f "$HOME/.local/bin/$old" "$data/mime/packages/$old.xml" \
+      "$menus/$old.desktop" "$menus/$old-sega.desktop" \
+      "$menus/$old-sega-multi.desktop" "$menus/$old-app.desktop" \
+      "$menus/$old-opt.desktop" "$HOME/.local/lib/$old/sega_extract.py" \
+      "$HOME/.local/lib/$old/uninstall.sh" \
+      "$HOME/.local/lib/$old"/__pycache__/sega_extract.*.pyc
+rmdir "$HOME/.local/lib/$old/__pycache__" "$HOME/.local/lib/$old" 2>/dev/null || true
 
 update-mime-database "$data/mime"
 kbuildsycoca6 --noincremental >/dev/null 2>&1 ||
   echo 'Note: the KDE menu cache was not refreshed. Log out and back in to see the menu.' >&2
 
-echo 'crackproof-menu is installed. Reopen Dolphin if the menu entries do not show up.'
+echo 'unsega is installed. Reopen Dolphin if the menu entries do not show up.'
 echo "To remove it: $libdir/uninstall.sh"

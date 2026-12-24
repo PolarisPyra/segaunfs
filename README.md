@@ -1,4 +1,4 @@
-# crackproof-menu
+# unsega
 
 A KDE Dolphin service menu for extracting local archives. Right-click one or more `.app` / `.opt` files and choose **Extract encrypted SEGA container** (**containers** when several are selected), or right-click a standard archive and choose **Extract Here**. Each action uses KDE's archive icon and appears directly in the context menu.
 
@@ -31,14 +31,14 @@ Use KDE Plasma 6 with Dolphin, Python 3.12 or newer at `/usr/bin/python3` with t
 Run as your desktop user without sudo.
 
 ```sh
-git clone https://github.com/PolarisPyra/crackproof-menu.git
-cd crackproof-menu
+git clone https://github.com/PolarisPyra/unsega.git
+cd unsega
 ./install.sh
 ```
 
 The installer first checks that everything it needs is there. If something is missing, it lists what to install and changes nothing. Run it again after a `git pull` to update.
 
-It writes the helper to `~/.local/bin`, the SEGA extractor and a copy of the uninstaller to `~/.local/lib/crackproof-menu`, and the menu entries and MIME definitions under `$XDG_DATA_HOME` (default `~/.local/share`). It replaces matching crackproof-menu files. It registers *.app and *.opt globally for this user, which may affect other files with those extensions. It sets no default opener.
+It writes the helper to `~/.local/bin`, the SEGA extractor and a copy of the uninstaller to `~/.local/lib/unsega`, and the menu entries and MIME definitions under `$XDG_DATA_HOME` (default `~/.local/share`). It replaces matching unsega files and removes an install from before the project was renamed from crackproof-menu. It registers *.app and *.opt globally for this user, which may affect other files with those extensions. It sets no default opener.
 
 Reopen Dolphin if the actions are missing. Check **Settings → Configure Dolphin → Context Menu** and select only local files. **Extract encrypted SEGA container** appears only when every selected file is a `.app` or `.opt`; **Extract Here** takes one archive at a time.
 
@@ -53,7 +53,7 @@ From the checkout:
 If you no longer have the checkout, run the installed copy:
 
 ```sh
-~/.local/lib/crackproof-menu/uninstall.sh
+~/.local/lib/unsega/uninstall.sh
 ```
 
 This removes the helper, the SEGA extractor, the menu entries and the MIME definitions, and refreshes KDE's caches. Extracted files stay in place.

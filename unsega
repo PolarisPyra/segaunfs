@@ -3,7 +3,7 @@ import contextlib, io, sys, subprocess, tempfile, time, zipfile, tarfile
 from pathlib import Path
 
 _here = Path(__file__).resolve().parent
-for _cand in (_here, _here.parent / 'lib' / 'crackproof-menu'):
+for _cand in (_here, _here.parent / 'lib' / 'unsega'):
     if (_cand / 'sega_extract.py').is_file():
         if str(_cand) not in sys.path:
             sys.path.insert(0, str(_cand))
@@ -31,7 +31,7 @@ class ProgressDialog:
         self.last = 0.0
         try:
             out = subprocess.run(
-                ['kdialog', '--title', 'crackproof-menu', '--progressbar',
+                ['kdialog', '--title', 'unsega', '--progressbar',
                  label, str(self.STEPS)],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, timeout=10).stdout.split()
@@ -161,17 +161,17 @@ def main(paths):
             print(log, end='', file=sys.stderr)
         done.append(line)
     if done:
-        subprocess.run(['notify-send', 'crackproof-menu',
+        subprocess.run(['notify-send', 'unsega',
                         '\n'.join(done + notes)])
     if errors:
         message = '\n\n'.join(errors)
         print(message, file=sys.stderr)
-        subprocess.run(['kdialog', '--title', 'crackproof-menu',
+        subprocess.run(['kdialog', '--title', 'unsega',
                         '--error', message])
     return 1 if errors else 0
 
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
-        sys.exit('usage: crackproof-menu <file>...')
+        sys.exit('usage: unsega <file>...')
     sys.exit(main([Path(arg).absolute() for arg in sys.argv[1:]]))

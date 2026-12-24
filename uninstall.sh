@@ -1,5 +1,5 @@
 #!/bin/sh
-# Remove crackproof-menu for the current user.  Extracted files are kept.
+# Remove unsega for the current user.  Extracted files are kept.
 # Needs no other project file, so the installed copy works by itself.
 set -eu
 
@@ -16,7 +16,7 @@ fi
 
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 menus="$data/kio/servicemenus"
-libdir="$HOME/.local/lib/crackproof-menu"
+libdir="$HOME/.local/lib/unsega"
 
 found=0
 remove() {
@@ -29,14 +29,11 @@ remove() {
   done
 }
 
-# The -app and -opt entries come from older versions.
-remove "$HOME/.local/bin/crackproof-menu" \
-       "$menus/crackproof-menu.desktop" \
-       "$menus/crackproof-menu-sega.desktop" \
-       "$menus/crackproof-menu-sega-multi.desktop" \
-       "$menus/crackproof-menu-app.desktop" \
-       "$menus/crackproof-menu-opt.desktop" \
-       "$data/mime/packages/crackproof-menu.xml" \
+remove "$HOME/.local/bin/unsega" \
+       "$menus/unsega-archive.desktop" \
+       "$menus/unsega-container.desktop" \
+       "$menus/unsega-containers.desktop" \
+       "$data/mime/packages/unsega.xml" \
        "$libdir/sega_extract.py" \
        "$libdir/uninstall.sh"
 rm -f -- "$libdir"/__pycache__/sega_extract.*.pyc
@@ -45,7 +42,7 @@ rmdir "$libdir/__pycache__" 2>/dev/null || true
 rmdir "$libdir" 2>/dev/null || true
 
 if [ "$found" -eq 0 ]; then
-  echo 'crackproof-menu is not installed.'
+  echo 'unsega is not installed.'
   exit 0
 fi
 
@@ -55,4 +52,4 @@ fi
 if command -v kbuildsycoca6 >/dev/null 2>&1; then
   kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 fi
-echo 'crackproof-menu is uninstalled. Extracted files were kept.'
+echo 'unsega is uninstalled. Extracted files were kept.'
