@@ -17,6 +17,9 @@ Container layout (verified against real SDHD .app/.opt images):
   * APP containers decrypt to an NTFS volume that holds up to ten
     layered dynamic VHD files (``internal_0.vhd`` .. ``internal_9.vhd``);
     the top layer's partition is the game filesystem.
+  * An update package only holds a differencing VHD.  Its parent, named
+    by UUID, is in another package (the base game or an earlier update),
+    so the layers of the whole chain are stacked across containers.
   * OPTION containers decrypt to a bare exFAT filesystem.
 
 Requires python3 and the ``cryptography`` package.  Game keys are
@@ -26,7 +29,7 @@ Extraction maps every file to its byte extents in the container first,
 then a few threads read, decrypt and write large page-aligned windows in
 on-disk order.  Cost is dominated by disk I/O, not by Python.
 
-CLI:  ``sega_extract.py <container> <output-dir>``
+CLI:  ``sega_extract.py <container>... <output-dir>``
 """
 
 from __future__ import annotations
@@ -39,14 +42,16 @@ import struct
 import sys
 import threading
 import time
+import uuid
 from array import array
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-__version__ = '1.1'
+__version__ = '1.2'
 
-__all__ = ['SegaError', 'Container', 'is_container', 'extract', 'GAME_KEYS']
+__all__ = ['SegaError', 'Container', 'is_container', 'inspect', 'plan',
+           'extract', 'GAME_KEYS']
 
 # ---------------------------------------------------------------------------
 # Fixed container constants.
@@ -213,6 +218,9 @@ class Container:
         self.use_custom_iv = bool(b[15])
         self.game_id = b[16:20]
         self.os_id = b[64:67]
+        self.timestamp = struct.unpack_from('<H5B', b, 20)
+        self.version = (b[30], b[29], b[28])
+        self.base_version = (b[78], b[77], b[76])   # updates only
         self.block_count, self.block_size, self.header_blocks = \
             struct.unpack_from('<QQQ', b, 32)
         self.data_offset = self.header_blocks * self.block_size
@@ -353,6 +361,30 @@ class Container:
                 # no page here) one byte past the end; mask it off.
                 column &= (1 << 8 * pages) - 1
                 dst[k:n:PAGE] = column.to_bytes(pages, 'little')
+
+
+class ContainerSet:
+    """Several containers behind one offset space.
+
+    The plaintext of container ``i`` starts at ``i * SPACING``, so an
+    extent's offset also says which container it is in.
+    """
+    SPACING = 1 << 48
+
+    def __init__(self, containers):
+        self.containers = containers
+
+    def split(self, offset):
+        """``(container index, offset inside that container)``"""
+        return divmod(offset, self.SPACING)
+
+    def read_exact_at(self, offset, n):
+        index, offset = self.split(offset)
+        return self.containers[index].read_exact_at(offset, n)
+
+    def read_uncached(self, offset, n):
+        index, offset = self.split(offset)
+        return self.containers[index].read_uncached(offset, n)
 
 
 def read_extents(container, extents):
@@ -1015,14 +1047,17 @@ def sector_runs(bitmap, start, length):
 
 class _Layer:
     __slots__ = ('disk_type', 'disk_size', 'block_size', 'bitmap_size',
-                 'bat', 'runs', 'run_starts', 'is_resident', 'resident')
+                 'bat', 'runs', 'run_starts', 'is_resident', 'resident',
+                 'uuid', 'parent_uuid', 'cluster_size', 'origin')
 
 
-class VhdStack:
-    """The internal_0..9.vhd layers of an APP container, read as one disk."""
+DIFFERENCING = 4        # VHD disk type that needs a parent
+
+
+class PackageLayers:
+    """The internal_0..9.vhd layers inside one APP container."""
 
     def __init__(self, container):
-        self.container = container
         ntfs = Ntfs(container)
         self.cluster_size = ntfs.cluster_size
         try:
@@ -1049,8 +1084,6 @@ class VhdStack:
             self.layers.append(self._probe_layer(ntfs, cands[0][1]))
         if not self.layers:
             raise SegaError('container has no internal_N.vhd layers')
-        self.total_size = self.layers[-1].disk_size
-        self._bitmaps = {}
 
     def _probe_layer(self, ntfs, mft):
         value = ntfs.find_value(mft, 0x80, '')
@@ -1058,6 +1091,9 @@ class VhdStack:
         if vhd_size < 512:
             raise SegaError(f'VHD file is too small ({vhd_size} bytes)')
         layer = _Layer()
+        layer.cluster_size = self.cluster_size
+        layer.origin = 0
+        layer.parent_uuid = None
         layer.is_resident = isinstance(value, ResidentValue)
         layer.resident = value.data if layer.is_resident else b''
         layer.runs = []
@@ -1081,7 +1117,8 @@ class VhdStack:
         data_offset, = struct.unpack_from('>Q', footer, 16)
         layer.disk_size, = struct.unpack_from('>Q', footer, 48)
         layer.disk_type, = struct.unpack_from('>I', footer, 60)
-        if layer.disk_type not in (2, 3, 4):
+        layer.uuid = uuid.UUID(bytes=footer[68:84])
+        if layer.disk_type not in (2, 3, DIFFERENCING):
             raise SegaError(f'unknown VHD disk type {layer.disk_type}')
         if layer.disk_size == 0:
             raise SegaError('VHD file reports zero size')
@@ -1095,6 +1132,8 @@ class VhdStack:
             table_offset, = struct.unpack_from('>Q', header, 16)
             max_entries, = struct.unpack_from('>I', header, 28)
             layer.block_size, = struct.unpack_from('>I', header, 32)
+            if layer.disk_type == DIFFERENCING:
+                layer.parent_uuid = uuid.UUID(bytes=header[40:56])
             if layer.block_size == 0 or layer.block_size % SECTOR:
                 raise SegaError('VHD has an invalid block size')
             if max_entries == 0 or max_entries > (1 << 28):
@@ -1104,6 +1143,35 @@ class VhdStack:
             bat_data = read_value_exact(value, table_offset, max_entries * 4)
             layer.bat = struct.unpack(f'>{max_entries}I', bat_data)
         return layer
+
+
+class VhdStack:
+    """The VHD layers of a base package and its updates, read as one disk.
+
+    ``containers`` is a ContainerSet ordered from the base package to the
+    newest update.
+    """
+
+    def __init__(self, containers):
+        self.container = containers
+        self.layers = []
+        for index, container in enumerate(containers.containers):
+            layers = PackageLayers(container).layers
+            bottom = layers[0]
+            if bottom.disk_type == DIFFERENCING and (
+                    not self.layers
+                    or bottom.parent_uuid != self.layers[-1].uuid):
+                raise SegaError(
+                    f'{os.path.basename(container.path)} is an update and '
+                    'needs the package it was made for')
+            if self.layers and bottom.disk_type != DIFFERENCING:
+                raise SegaError(
+                    f'{os.path.basename(container.path)} is not an update')
+            for layer in layers:
+                layer.origin = index * containers.SPACING
+            self.layers += layers
+        self.total_size = self.layers[-1].disk_size
+        self._bitmaps = {}
 
     # -- reading ----------------------------------------------------------
 
@@ -1191,7 +1259,7 @@ class VhdStack:
             return
         if offset < 0:
             raise SegaError('VHD offset is negative')
-        cs = self.cluster_size
+        cs = layer.cluster_size
         while length > 0:
             idx = bisect.bisect_right(layer.run_starts, offset // cs) - 1
             if idx < 0:
@@ -1202,7 +1270,7 @@ class VhdStack:
             if take <= 0:
                 raise SegaError(
                     'VHD offset falls in a sparse gap of its VHD file')
-            yield disk + in_run, take
+            yield layer.origin + disk + in_run, take
             offset += take
             length -= take
 
@@ -1672,8 +1740,8 @@ class _Window:
 class _Pipeline:
     """Worker threads that read, decrypt and write windows."""
 
-    def __init__(self, container, on_progress):
-        self.container = container
+    def __init__(self, containers, on_progress):
+        self.containers = containers
         self.on_progress = on_progress
         self.lock = threading.Lock()
         self.done_files = 0
@@ -1681,27 +1749,32 @@ class _Pipeline:
         self.error = None
         self.outputs = set()        # files that may still be open
         self.last_progress = time.monotonic()
-        # Direct I/O skips the page cache: no extra copy, and a huge
-        # container does not push everything else out of memory.
-        self.fd = -1
-        direct = getattr(os, 'O_DIRECT', 0)
-        if direct and container.data_offset % PAGE == 0:
-            try:
-                self.fd = os.open(container.path,
-                                  os.O_RDONLY | os.O_CLOEXEC | direct)
-                os.preadv(self.fd, [mmap.mmap(-1, PAGE)],
-                          container.data_offset)
-            except OSError:         # not supported by this filesystem
-                if self.fd >= 0:
-                    os.close(self.fd)
-                    self.fd = -1
-        if self.fd < 0:
-            self.fd = os.open(container.path, os.O_RDONLY | os.O_CLOEXEC)
+        self.fds = [self._open(c) for c in containers.containers]
         self.queue = queue.Queue(WORKERS * 2)
         self.threads = [threading.Thread(target=self._work, daemon=True)
                         for _ in range(WORKERS)]
         for t in self.threads:
             t.start()
+
+    @staticmethod
+    def _open(container):
+        """Open a container for reading data.
+
+        Direct I/O skips the page cache: no extra copy, and a huge
+        container does not push everything else out of memory.
+        """
+        direct = getattr(os, 'O_DIRECT', 0)
+        if direct and container.data_offset % PAGE == 0:
+            fd = -1
+            try:
+                fd = os.open(container.path,
+                             os.O_RDONLY | os.O_CLOEXEC | direct)
+                os.preadv(fd, [mmap.mmap(-1, PAGE)], container.data_offset)
+                return fd
+            except OSError:         # not supported by this filesystem
+                if fd >= 0:
+                    os.close(fd)
+        return os.open(container.path, os.O_RDONLY | os.O_CLOEXEC)
 
     # -- called from the main thread ----------------------------------------
 
@@ -1741,7 +1814,8 @@ class _Pipeline:
                 self.queue.put(None, timeout=0.05)
             except queue.Full:
                 pass
-        os.close(self.fd)
+        for fd in self.fds:
+            os.close(fd)
         for output in self.outputs:
             output.close()
 
@@ -1769,18 +1843,19 @@ class _Pipeline:
                 self.error = exc
 
     def _process(self, window, ct, pt):
-        container = self.container
         start = window.start
         n = window.end - start
         if n:
+            index, local = self.containers.split(start)
+            container = self.containers.containers[index]
             got = 0
             while got < n:
-                r = os.preadv(self.fd, [ct[got:n]],
-                              container.data_offset + start + got)
+                r = os.preadv(self.fds[index], [ct[got:n]],
+                              container.data_offset + local + got)
                 if r <= 0:
                     raise SegaError('container data ends early')
                 got += r
-            container.decrypt_pages(ct[:n], pt, start)
+            container.decrypt_pages(ct[:n], pt, local)
         files = nbytes = 0
         for output, offset, source, length in window.pieces:
             if isinstance(source, int):
@@ -1790,7 +1865,7 @@ class _Pipeline:
         self.add_done(files, nbytes)
 
 
-def _extract_files(container, jobs, pipeline):
+def _extract_files(containers, jobs, pipeline):
     """Map ``(output, value)`` jobs to windows and feed the pipeline."""
     window = _Window()
     for output, value in jobs:
@@ -1811,7 +1886,8 @@ def _extract_files(container, jobs, pipeline):
                 window.pieces.append((output, offset, source, length))
                 offset += length
                 continue
-            if source < 0 or source + length > container.length:
+            index, local = containers.split(source)
+            if local + length > containers.containers[index].length:
                 raise SegaError(f'{output.dest}: container data ends early')
             while length:
                 start = source // PAGE * PAGE
@@ -1850,32 +1926,171 @@ def _extract_files(container, jobs, pipeline):
         pipeline.submit(window)
 
 
-def extract(path, outdir, progress=None):
-    """Extract a SEGA container into ``outdir``.
+class Package:
+    """What a container says about itself, for planning an extraction."""
 
-    ``progress`` (optional) is called from this thread as
-    ``progress(files_done, files_total, bytes_done, bytes_total)``, a few
-    times per second and once at the end.  Returns ``(files, bytes)``.
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        self.name = os.path.basename(self.path)
+        container = Container(self.path)
+        try:
+            self.game = container.game_id.decode('ascii', 'replace')
+            self.version = container.version
+            self.base_version = container.base_version
+            self.order = (container.version, container.timestamp)
+            self.uuid = self.parent_uuid = None
+            self.is_app = container.container_type != 2
+            if self.is_app:
+                layers = PackageLayers(container).layers
+                self.uuid = layers[-1].uuid
+                self.parent_uuid = layers[0].parent_uuid
+        finally:
+            container.close()
+
+    @property
+    def is_update(self):
+        return self.parent_uuid is not None
+
+
+def version_text(version):
+    return '%d.%02d.%02d' % version
+
+
+def inspect(path):
+    """Read a container's Package description, or raise SegaError."""
+    return Package(path)
+
+
+def _packages_beside(path):
+    """Every readable .app package in the same folder as ``path``."""
+    folder = os.path.dirname(path)
+    for name in sorted(os.listdir(folder)):
+        if name.lower().endswith('.app'):
+            try:
+                package = Package(os.path.join(folder, name))
+            except (SegaError, OSError, struct.error):
+                continue
+            if package.is_app:
+                yield package
+
+
+def plan(paths):
+    """Turn selected containers into extraction jobs.
+
+    Returns ``(jobs, notes, problems)``.  A job is a list of Packages
+    from the base package to the newest update, ready for extract(); notes
+    and problems are messages for the user.
+
+    An update is matched to its parent by VHD UUID, first among the
+    selected files and then in the update's folder.  Updates that build on
+    each other are chained in order.  Updates made for the same parent
+    each replace the whole difference, so they cannot be combined: the
+    newest one is used.
     """
+    jobs, notes, problems = [], [], []
+    selected = []
+    for path in dict.fromkeys(os.path.abspath(p) for p in paths):
+        try:
+            package = Package(path)
+        except (SegaError, OSError, struct.error) as exc:
+            problems.append(f'{os.path.basename(path)}: {exc}')
+            continue
+        if package.is_app:
+            selected.append(package)
+        else:
+            jobs.append([package])
+
+    known = {}
+    for package in selected:
+        known.setdefault(package.uuid, package)
+    searched = set()
+
+    def chain_for(package):
+        chain = [package]
+        while chain[0].is_update:
+            child = chain[0]
+            parent = known.get(child.parent_uuid)
+            folder = os.path.dirname(child.path)
+            if parent is None and folder not in searched:
+                searched.add(folder)
+                for other in _packages_beside(child.path):
+                    known.setdefault(other.uuid, other)
+                parent = known.get(child.parent_uuid)
+            if parent is None:
+                raise SegaError(
+                    f'{child.name} is an update to {child.game} '
+                    f'{version_text(child.base_version)}, which was not '
+                    'found. Select that package too, or put it in the '
+                    'same folder.')
+            if any(parent.uuid == p.uuid for p in chain):
+                raise SegaError(f'{child.name} has a circular parent')
+            chain.insert(0, parent)
+        return chain
+
+    groups = {}
+    for package in selected:
+        try:
+            chain = chain_for(package)
+        except SegaError as exc:
+            problems.append(str(exc))
+            continue
+        groups.setdefault(chain[0].uuid, []).append(chain)
+    for chains in groups.values():
+        best = max(chains, key=lambda c: (c[-1].order, len(c)))
+        used = {package.uuid for package in best}
+        for chain in chains:
+            package = chain[-1]
+            if package.uuid not in used:
+                notes.append(
+                    f'{version_text(package.version)} was not needed: '
+                    f'{version_text(best[-1].version)} replaces it')
+        jobs.append(best)
+    return jobs, notes, problems
+
+
+def extract(paths, outdir, progress=None):
+    """Extract one container, or a base package plus updates.
+
+    ``paths`` is a path, or a list of paths ordered from the base package
+    to the newest update (see plan()).  ``progress`` (optional) is called
+    from this thread as ``progress(files_done, files_total, bytes_done,
+    bytes_total)``, a few times per second and once at the end.  Returns
+    ``(files, bytes)``.
+    """
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
     outdir = os.path.abspath(outdir)
     os.makedirs(outdir, exist_ok=True)
-    container = Container(path)
+    containers = []
     try:
-        return _extract(container, outdir, progress)
+        for path in paths:
+            container = Container(path)
+            containers.append(container)
+            missing = (container.data_offset + container.length
+                       - os.path.getsize(path))
+            if missing > 0:
+                raise SegaError(
+                    f'{os.path.basename(path)} is incomplete: '
+                    f'{missing:,} bytes are missing from the end')
+        return _extract(ContainerSet(containers), outdir, progress)
     finally:
-        container.close()
+        for container in containers:
+            container.close()
 
 
-def _extract(container, outdir, progress):
-    if container.container_type == 2:
-        vol = ExFat(container)
+def _extract(containers, outdir, progress):
+    first = containers.containers[0]
+    is_option = first.container_type == 2
+    if is_option:
+        if len(containers.containers) > 1:
+            raise SegaError('option containers cannot be combined')
+        vol = ExFat(first)
         entries, warnings = vol.scan()
 
         def value_for(entry):
             return vol.open_stream(*entry.stream)
     else:
-        stack = VhdStack(container)
-        ntfs = Ntfs(PartitionReader(stack))
+        ntfs = Ntfs(PartitionReader(VhdStack(containers)))
         entries, warnings = ntfs.scan()
 
         def value_for(entry):
@@ -1905,7 +2120,7 @@ def _extract(container, outdir, progress):
             files.append((e, dest))
             total_bytes += e.size
     total_files = len(files)
-    if container.container_type != 2:
+    if not is_option:
         files.sort(key=lambda f: f[0].mft)      # read the MFT in order
 
     jobs = []
@@ -1918,9 +2133,9 @@ def _extract(container, outdir, progress):
         if progress is not None:
             progress(done_files, total_files, done_bytes, total_bytes)
 
-    pipeline = _Pipeline(container, on_progress)
+    pipeline = _Pipeline(containers, on_progress)
     try:
-        _extract_files(container, ((o, v) for _, o, v in jobs), pipeline)
+        _extract_files(containers, ((o, v) for _, o, v in jobs), pipeline)
         pipeline.finish()
     finally:
         pipeline.shutdown()
@@ -1954,12 +2169,21 @@ def _make_progress():
 
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
-    if len(argv) != 3:
-        print(f'usage: {argv[0]} <container.app|.opt> <output-dir>',
+    if len(argv) < 3:
+        print(f'usage: {argv[0]} <container.app|.opt>... <output-dir>',
               file=sys.stderr)
         return 2
     try:
-        files, nbytes = extract(argv[1], argv[2], progress=_make_progress())
+        jobs, notes, problems = plan(argv[1:-1])
+        if problems:
+            raise SegaError('; '.join(problems))
+        if len(jobs) != 1:
+            raise SegaError('these containers do not belong together; '
+                            'extract them one at a time')
+        for note in notes:
+            print(f'note: {note}', file=sys.stderr)
+        files, nbytes = extract([p.path for p in jobs[0]], argv[-1],
+                                progress=_make_progress())
     except SegaError as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 1

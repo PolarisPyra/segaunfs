@@ -68,14 +68,19 @@ class ProgressDialog:
         self.service = None
 
 
-def extract_sega(src, folder):
-    """Extract a SEGA container while showing a progress dialog."""
-    dialog = ProgressDialog(f'Extracting {src.name}…')
+def extract_sega(packages, folder):
+    """Extract a package chain while showing a progress dialog."""
+    if len(packages) == 1:
+        label = packages[0].name
+    else:
+        label = packages[0].game + ' ' + ' + '.join(
+            sega_extract.version_text(p.version) for p in packages)
+    dialog = ProgressDialog(f'Extracting {label}…')
     err = io.StringIO()
     try:
         with contextlib.redirect_stderr(err):
             sega_extract.extract(
-                src, folder,
+                [p.path for p in packages], folder,
                 progress=lambda _files, _total, done, total:
                     dialog.update(done, total))
     finally:
@@ -83,53 +88,90 @@ def extract_sega(src, folder):
     return err.getvalue()
 
 
-def extract(src):
+def extract_archive(src, folder):
+    """Extract an unencrypted ZIP or tar archive."""
+    if zipfile.is_zipfile(src):
+        with zipfile.ZipFile(src) as archive:
+            for entry in archive.infolist():
+                path = Path(entry.filename)
+                if entry.flag_bits & 1 or path.is_absolute() or '..' in path.parts:
+                    raise ValueError('Encrypted or unsafe ZIP entry.')
+            archive.extractall(folder)
+        return ''
+    try:
+        with tarfile.open(src, 'r:*') as archive:
+            for entry in archive:
+                if not (entry.isfile() or entry.isdir()):
+                    raise ValueError('Links and special files are unsupported.')
+                archive.extract(entry, folder, filter='data')
+    except tarfile.ReadError:
+        if sega_extract is None:
+            raise ValueError(
+                'SEGA container support is unavailable '
+                f'({sega_import_error}). Install the python3 '
+                '"cryptography" package and re-run install.sh.') from None
+        raise ValueError(
+            'This file is not a readable ZIP, tar archive or SEGA '
+            'container. The filename extension alone does not '
+            'identify the format.') from None
+    return ''
+
+
+def extract_beside(src, run):
+    """Run an extraction into a staging folder, then move it beside src."""
     dest = src.with_name(src.stem + ' (extracted)')
     if dest.exists() or dest.is_symlink():
         raise ValueError(f'{dest.name} already exists.')
-    sega_log = ''
     with tempfile.TemporaryDirectory(dir=src.parent, prefix='.extract-') as tmp:
         folder = Path(tmp) / 'output'
         folder.mkdir()
-        if zipfile.is_zipfile(src):
-            with zipfile.ZipFile(src) as archive:
-                for entry in archive.infolist():
-                    path = Path(entry.filename)
-                    if entry.flag_bits & 1 or path.is_absolute() or '..' in path.parts:
-                        raise ValueError('Encrypted or unsafe ZIP entry.')
-                archive.extractall(folder)
-        elif sega_extract is not None and sega_extract.is_container(src):
-            sega_log = extract_sega(src, folder)
-        else:
-            with tarfile.open(src, 'r:*') as archive:
-                for entry in archive:
-                    if not (entry.isfile() or entry.isdir()):
-                        raise ValueError('Links and special files are unsupported.')
-                    archive.extract(entry, folder, filter='data')
+        log = run(folder)
         folder.rename(dest)
-    return dest, sega_log
+    return dest, log
+
+
+def main(paths):
+    sega, tasks, notes, errors = [], [], [], []
+    for path in paths:
+        if (sega_extract is not None and not zipfile.is_zipfile(path)
+                and sega_extract.is_container(path)):
+            sega.append(path)
+        else:
+            tasks.append((path, lambda folder, path=path:
+                          extract_archive(path, folder)))
+    if sega:
+        jobs, notes, errors = sega_extract.plan(sega)
+        for packages in jobs:
+            # A base game with updates is named after its newest update.
+            tasks.append((Path(packages[-1].path),
+                          lambda folder, packages=packages:
+                          extract_sega(packages, folder)))
+
+    done = []
+    for src, run in tasks:
+        try:
+            dest, log = extract_beside(src, run)
+        except Exception as err:
+            errors.append(f'{src.name}: {err}' if len(paths) > 1 else str(err))
+            continue
+        line = f'Extracted to {dest.name}'
+        skipped = log.count('warning:')
+        if skipped:
+            line += f' ({skipped} malformed entries skipped)'
+            print(log, end='', file=sys.stderr)
+        done.append(line)
+    if done:
+        subprocess.run(['notify-send', 'crackproof-menu',
+                        '\n'.join(done + notes)])
+    if errors:
+        message = '\n\n'.join(errors)
+        print(message, file=sys.stderr)
+        subprocess.run(['kdialog', '--title', 'crackproof-menu',
+                        '--error', message])
+    return 1 if errors else 0
 
 
 if __name__ == '__main__':
-    try:
-        dest, sega_log = extract(Path(sys.argv[1]).absolute())
-    except Exception as err:
-        if isinstance(err, tarfile.ReadError) and sega_extract is None:
-            msg = ('SEGA container support is unavailable '
-                   f'({sega_import_error}). Install the python3 '
-                   '"cryptography" package and re-run install.sh.')
-        elif isinstance(err, tarfile.ReadError):
-            msg = ('This file is not a readable ZIP, tar archive or SEGA '
-                   'container. The filename extension alone does not '
-                   'identify the format.')
-        else:
-            msg = str(err)
-        print(msg, file=sys.stderr)
-        subprocess.run(['kdialog', '--title', 'crackproof-menu', '--error', msg])
-        sys.exit(1)
-    body = f'Extracted to {dest.name}'
-    skipped = sega_log.count('warning:')
-    if skipped:
-        body += f' ({skipped} malformed entries skipped)'
-        print(sega_log, end='', file=sys.stderr)
-    subprocess.run(['notify-send', 'crackproof-menu', body])
+    if len(sys.argv) < 2:
+        sys.exit('usage: crackproof-menu <file>...')
+    sys.exit(main([Path(arg).absolute() for arg in sys.argv[1:]]))
