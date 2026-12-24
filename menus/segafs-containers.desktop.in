@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Service
 MimeType=application/x-sega-fscrypt-app;application/x-sega-fscrypt-opt;
-Actions=UnsegaContainer;
+Actions=SegafsContainers;
 X-KDE-Protocol=file
-X-KDE-RequiredNumberOfUrls=1
+X-KDE-MinNumberOfUrls=2
 X-KDE-Priority=TopLevel
 
-[Desktop Action UnsegaContainer]
-Name=Extract encrypted SEGA container
+[Desktop Action SegafsContainers]
+Name=Extract encrypted SEGA containers
 Icon=archive-extract
-Exec="@PROGRAM@" %f
+Exec="@PROGRAM@" %F
