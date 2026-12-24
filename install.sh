@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install segafs for the current user.  Safe to run again to update.
+# Install segaunfs for the current user.  Safe to run again to update.
 set -eu
 cd "$(dirname "$0")"
 
@@ -16,18 +16,18 @@ esac
 
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 menus="$data/kio/servicemenus"
-mime="$data/mime/packages/segafs.xml"
-program="$HOME/.local/bin/segafs"
-libdir="$HOME/.local/lib/segafs"
+mime="$data/mime/packages/segaunfs.xml"
+program="$HOME/.local/bin/segaunfs"
+libdir="$HOME/.local/lib/segaunfs"
 
 # Check everything first, so that a failed install changes nothing.
 missing=''
 need() { missing="$missing
   - $1"; }
 
-for file in segafs sega_extract.py segafs.xml uninstall.sh \
-            menus/segafs-archive.desktop.in menus/segafs-container.desktop.in \
-            menus/segafs-containers.desktop.in; do
+for file in segaunfs sega_extract.py segaunfs.xml uninstall.sh \
+            menus/segaunfs-archive.desktop.in menus/segaunfs-container.desktop.in \
+            menus/segaunfs-containers.desktop.in; do
   [ -f "$file" ] || die "$file is missing from this folder. Download the project again."
 done
 if [ ! -x /usr/bin/python3 ]; then
@@ -49,10 +49,10 @@ import sys
 sys.exit(any(c in sys.argv[1] for c in '\n\r"\\$\x60%'))
 PY
 
-install -Dm755 segafs "$program"
+install -Dm755 segaunfs "$program"
 install -Dm644 sega_extract.py "$libdir/sega_extract.py"
 install -Dm755 uninstall.sh "$libdir/uninstall.sh"
-install -Dm644 segafs.xml "$mime"
+install -Dm644 segaunfs.xml "$mime"
 mkdir -p "$menus"
 /usr/bin/python3 - "$program" "$menus" <<'PY'
 import sys
@@ -64,7 +64,7 @@ for template in Path('menus').glob('*.desktop.in'):
     target.chmod(0o755)
 PY
 # Remove files installed under this project's earlier names.
-for old in crackproof-menu unsega; do
+for old in crackproof-menu unsega segafs; do
   rm -f "$HOME/.local/bin/$old" "$data/mime/packages/$old.xml" \
         "$HOME/.local/lib/$old/sega_extract.py" \
         "$HOME/.local/lib/$old/uninstall.sh" \
@@ -80,5 +80,5 @@ update-mime-database "$data/mime"
 kbuildsycoca6 --noincremental >/dev/null 2>&1 ||
   echo 'Note: the KDE menu cache was not refreshed. Log out and back in to see the menu.' >&2
 
-echo 'segafs is installed. Reopen Dolphin if the menu entries do not show up.'
+echo 'segaunfs is installed. Reopen Dolphin if the menu entries do not show up.'
 echo "To remove it: $libdir/uninstall.sh"

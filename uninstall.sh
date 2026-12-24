@@ -1,5 +1,5 @@
 #!/bin/sh
-# Remove segafs for the current user.  Extracted files are kept.
+# Remove segaunfs for the current user.  Extracted files are kept.
 # Needs no other project file, so the installed copy works by itself.
 set -eu
 
@@ -16,7 +16,7 @@ fi
 
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 menus="$data/kio/servicemenus"
-libdir="$HOME/.local/lib/segafs"
+libdir="$HOME/.local/lib/segaunfs"
 
 found=0
 remove() {
@@ -29,11 +29,11 @@ remove() {
   done
 }
 
-remove "$HOME/.local/bin/segafs" \
-       "$menus/segafs-archive.desktop" \
-       "$menus/segafs-container.desktop" \
-       "$menus/segafs-containers.desktop" \
-       "$data/mime/packages/segafs.xml" \
+remove "$HOME/.local/bin/segaunfs" \
+       "$menus/segaunfs-archive.desktop" \
+       "$menus/segaunfs-container.desktop" \
+       "$menus/segaunfs-containers.desktop" \
+       "$data/mime/packages/segaunfs.xml" \
        "$libdir/sega_extract.py" \
        "$libdir/uninstall.sh"
 rm -f -- "$libdir"/__pycache__/sega_extract.*.pyc
@@ -42,7 +42,7 @@ rmdir "$libdir/__pycache__" 2>/dev/null || true
 rmdir "$libdir" 2>/dev/null || true
 
 if [ "$found" -eq 0 ]; then
-  echo 'segafs is not installed.'
+  echo 'segaunfs is not installed.'
   exit 0
 fi
 
@@ -52,4 +52,4 @@ fi
 if command -v kbuildsycoca6 >/dev/null 2>&1; then
   kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 fi
-echo 'segafs is uninstalled. Extracted files were kept.'
+echo 'segaunfs is uninstalled. Extracted files were kept.'
