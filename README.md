@@ -2,6 +2,8 @@
 
 A KDE Dolphin service menu for extracting local archives. Right-click one or more `.app` / `.opt` files and choose **Extract encrypted SEGA container** (**containers** when several are selected), or right-click a standard archive and choose **Extract Here**. Each action uses KDE's archive icon and appears directly in the context menu.
 
+**Group updates:** select a base game and its updates together and extract them in one go. You get one folder with the complete updated game, and the updates are put in the right order for you. Selecting just an update works too, as long as its base game is in the same folder. See [Base games and updates](#base-games-and-updates).
+
 **Format support** depends on the file contents, not the extension:
 
 * **SEGA ALL.Net containers** (`.app` / `.opt`) are decrypted and extracted natively by `sega_extract.py`, in pure Python: BootId and per-page AES-128-CBC decryption, NTFS plus layered dynamic-VHD reading for `.app` game images, and exFAT reading for `.opt` option images. The per-game key table is embedded; a container whose game id is not in the table cannot be decrypted. Extraction is read-only: nothing is mounted and the container is never modified.
